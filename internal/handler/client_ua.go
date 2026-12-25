@@ -14,9 +14,16 @@ type clientUARule struct {
 	client   string
 }
 
+// NekoBox / NekoRay / NB4A / Matsuri / SagerNet 的 UA 关键词。
+// NekoBox 的 UA 形如 `NekoBox/Android/1.4.2 (Prefer ClashMeta Format)`,含 "clash" 子串,
+// 部分改版也可能含 "sing-box" 子串 → 必须排在 sing-box 与 Clash 之前。
+// 其 Clash YAML 解析器没有 tsubasa 分支,只有 URI 列表能同时导入 cns:// 与 tsubasa://import/v1/。
+var nekoBoxUAKeywords = []string{"nekobox", "nekoray", "nb4a", "matsuri", "sagernet"}
+
 // clientUARules 的顺序即优先级,靠前的先匹配:
 //   - Stash 的 UA 形如 `Stash/2.5.0 Clash/1.9.0`,含 "clash" 子串 → 必须排在 Clash 之前
 //   - Surge Mac 的 UA 含 "surge" → 必须排在 Surge 之前
+//   - NekoBox 族含 "clash" 或 "sing-box" 子串 → 必须排在 sing-box 与 Clash 之前
 var clientUARules = []clientUARule{
 	{[]string{"stash"}, "stash"},
 	{[]string{"shadowrocket"}, "shadowrocket"},
@@ -26,6 +33,7 @@ var clientUARules = []clientUARule{
 	{[]string{"quantumult%20x", "quantumult x", "quantumultx"}, "qx"},
 	{[]string{"egern"}, "egern"},
 	{[]string{"surfboard"}, "surfboard"},
+	{nekoBoxUAKeywords, "v2ray"},
 	{[]string{"sing-box", "sfi/", "sfa/", "sfm/", "sft/"}, "sing-box"},
 	// 裸 "v2ray" 是这一族的兜底:子串匹配,同时覆盖 v2rayN / v2rayNG / v2rayU / v2rayA / v2rayW,
 	// 以及只报 `v2ray/x.y.z` 的客户端。以前只列了 v2rayn / v2rayng,列表之外的推断不出格式,
@@ -33,11 +41,28 @@ var clientUARules = []clientUARule{
 	{[]string{"v2ray", "v2box"}, "v2ray"},
 	// Happ(Android / 桌面),UA 形如 `Happ/3.26.1`:归到 base64 URI 列表,那是兼容面最广的格式
 	{[]string{"happ/"}, "v2ray"},
-	// NekoBox 的 UA 形如 `NekoBox/Android/1.4.2 (Prefer ClashMeta Format)`,含 "clash" 子串 → 必须排在 Clash 之前。
-	// 其 Clash YAML 解析器没有 tsubasa 分支,只有 URI 列表能同时导入 cns:// 与 tsubasa://import/v1/。
-	{[]string{"nekobox"}, "v2ray"},
 	// Clash 系放最后兜底:mihomo / Clash.Meta / clash-verge / ClashforWindows 都归到这里
 	{[]string{"mihomo", "clash"}, "clash"},
+}
+
+func isNekoBoxUA(ua string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ua))
+	for _, keyword := range nekoBoxUAKeywords {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNekoBoxSubscriptionRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("t")), "nekobox") {
+		return true
+	}
+	return isNekoBoxUA(r.Header.Get("User-Agent"))
 }
 
 func detectClientTypeFromUA(ua string) string {
@@ -59,6 +84,9 @@ func resolveClientType(r *http.Request) string {
 	// MeowX(官方客户端)吃的就是 Clash YAML,后面一律按 clash 走
 	if strings.EqualFold(clientType, meowXClientType) {
 		return "clash"
+	}
+	if strings.EqualFold(clientType, "nekobox") {
+		return "v2ray"
 	}
 	if !strings.EqualFold(clientType, "auto") {
 		return clientType

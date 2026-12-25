@@ -872,8 +872,20 @@ export default function URI_Producer(): Producer {
                 const tHost = String(proxy.server || '').includes(':') && !String(proxy.server || '').startsWith('[')
                     ? `[${proxy.server}]`
                     : String(proxy.server || '');
-                const hostPort = `${tHost}:${proxy.port}`;
-                const portRange = proxy['port-range'] || proxy.portRange || '';
+                const rawPortRange = String(proxy['port-range'] || proxy.portRange || '').trim();
+                const rangeMatch = rawPortRange.match(/^(\d{1,5})\s*-\s*(\d{1,5})$/);
+                let normalizedRange = '';
+                let rangeStartPort = 0;
+                if (rangeMatch) {
+                    const start = Number(rangeMatch[1]);
+                    const end = Number(rangeMatch[2]);
+                    if (start >= 1 && start <= 65535 && end > start && end <= 65535) {
+                        normalizedRange = `${start}-${end}`;
+                        rangeStartPort = start;
+                    }
+                }
+                const resolvedPort = Number(proxy.port ?? 0) || rangeStartPort;
+                const hostPort = `${tHost}:${resolvedPort}`;
                 const portHopSeconds =
                     Number(
                         proxy['port-hop'] ??
@@ -886,10 +898,9 @@ export default function URI_Producer(): Producer {
                 const hasFEC = typeof proxy.fec === 'boolean';
                 const servers = Array.isArray(proxy.servers) ? proxy.servers.map(String) : [];
                 const transport = String(proxy.transport || '').toLowerCase();
-                const hasImportV1Fields = Boolean(portRange) || portHopSeconds > 0 || hasFEC || paths > 0 || servers.length > 1;
                 const hasStandardOnlyFields = (transport !== '' && transport !== 'udp') || Boolean(proxy.sni) || Boolean(proxy.look) || Boolean(proxy.via) || Boolean(proxy.ip);
 
-                if (hasImportV1Fields && !hasStandardOnlyFields) {
+                if (!hasStandardOnlyFields) {
                     const payload: Record<string, unknown> = {
                         v: 1,
                         name: proxy.name || hostPort,
@@ -901,7 +912,7 @@ export default function URI_Producer(): Producer {
                     if (typeof rawObfs === 'boolean') payload.obfs = rawObfs;
                     else if (typeof rawObfs === 'string' && rawObfs !== '' && rawObfs !== 'none') payload.obfs = true;
                     if (paths > 0) payload.paths = paths;
-                    if (portRange) payload.portRange = String(portRange);
+                    if (normalizedRange) payload.portRange = normalizedRange;
                     if (portHopSeconds > 0) payload.portHopSeconds = portHopSeconds;
                     const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
                     let bin = '';
@@ -931,8 +942,8 @@ export default function URI_Producer(): Producer {
                     if (proxy.ip) {
                         tsParams.push(`ip=${encodeURIComponent(String(proxy.ip))}`);
                     }
-                    if (portRange) {
-                        tsParams.push(`port-range=${encodeURIComponent(String(portRange))}`);
+                    if (normalizedRange) {
+                        tsParams.push(`port-range=${encodeURIComponent(normalizedRange)}`);
                     }
                     if (portHopSeconds > 0) {
                         tsParams.push(`port-hop-seconds=${portHopSeconds}`);

@@ -11,21 +11,195 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser"
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
 )
 
+const defaultCNSPort = 23333
+
+func cleanCustomURIText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\uFEFF', '\u200B', '\u200C', '\u200D', '\u2060':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+func trimURIWrappingPunctuation(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		if last == '`' || last == '"' || last == '\'' || last == ',' || last == ';' || last == '>' || last == ')' {
+			s = strings.TrimSpace(s[:len(s)-1])
+			continue
+		}
+		break
+	}
+	return s
+}
+
 func isCNSURI(line string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "cns://")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(cleanCustomURIText(line))), "cns://")
 }
 
 func isTsubasaURI(line string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "tsubasa://")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(cleanCustomURIText(line))), "tsubasa://")
+}
+
+func isTsubasaImportV1URI(line string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(cleanCustomURIText(line))), "tsubasa://import/v1/")
 }
 
 func isCustomProtocolURI(line string) bool {
 	return isCNSURI(line) || isTsubasaURI(line)
+}
+
+func findSchemeIndexInLine(line, schemePrefix string) int {
+	lower := strings.ToLower(line)
+	idx := strings.Index(lower, schemePrefix)
+	if idx < 0 {
+		return -1
+	}
+	if idx == 0 {
+		return 0
+	}
+	// 如果该行本身已经是另一个 scheme:// 链接（例如 https://...?url=cns://...），不要错误截断。
+	if firstScheme := strings.Index(lower, "://"); firstScheme >= 0 && firstScheme < idx {
+		return -1
+	}
+	prev := rune(line[idx-1])
+	if unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+		return -1
+	}
+	return idx
+}
+
+// extractCustomProtocolURI 从可能带前缀标签（如 "Tsubasa: tsubasa://..."、"- cns://..."）的行中提取自定义协议 URI。
+func extractCustomProtocolURI(raw string) (string, bool) {
+	cleaned := strings.TrimSpace(cleanCustomURIText(raw))
+	if cleaned == "" {
+		return "", false
+	}
+	if isCustomProtocolURI(cleaned) {
+		return trimURIWrappingPunctuation(cleaned), true
+	}
+	cnsIdx := findSchemeIndexInLine(cleaned, "cns://")
+	tsIdx := findSchemeIndexInLine(cleaned, "tsubasa://")
+	idx := -1
+	switch {
+	case cnsIdx >= 0 && tsIdx >= 0:
+		if cnsIdx < tsIdx {
+			idx = cnsIdx
+		} else {
+			idx = tsIdx
+		}
+	case cnsIdx >= 0:
+		idx = cnsIdx
+	case tsIdx >= 0:
+		idx = tsIdx
+	}
+	if idx < 0 {
+		return "", false
+	}
+	return trimURIWrappingPunctuation(cleaned[idx:]), true
+}
+
+func isBase64ContinuationLine(line string) bool {
+	s := strings.TrimSpace(cleanCustomURIText(line))
+	if s == "" || strings.Contains(s, "://") {
+		return false
+	}
+	if strings.HasPrefix(s, "#") || strings.HasPrefix(s, ";") || strings.HasPrefix(s, "[") {
+		return false
+	}
+	seenPad := false
+	for _, r := range s {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '+' || r == '/' {
+			if seenPad {
+				return false
+			}
+			continue
+		}
+		if r == '=' {
+			seenPad = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isCompleteTsubasaImportV1(uri string) bool {
+	if !isTsubasaImportV1URI(uri) {
+		return false
+	}
+	prefixLen := len("tsubasa://import/v1/")
+	encoded := strings.TrimSpace(cleanCustomURIText(uri)[prefixLen:])
+	if idx := strings.IndexAny(encoded, "?#"); idx >= 0 {
+		encoded = encoded[:idx]
+	}
+	rawJSON, err := decodeBase64Flexible(encoded)
+	if err != nil {
+		return false
+	}
+	var obj map[string]any
+	return json.Unmarshal(rawJSON, &obj) == nil && len(obj) > 0
+}
+
+// splitMultipleCustomURIsOnLine 拆分同一行中以空白分隔的多条 cns:// 或 tsubasa:// 链接。
+func splitMultipleCustomURIsOnLine(line string) []string {
+	lower := strings.ToLower(line)
+	var starts []int
+	for i := 0; i < len(lower); i++ {
+		if strings.HasPrefix(lower[i:], "tsubasa://") || strings.HasPrefix(lower[i:], "cns://") {
+			if i == 0 || unicode.IsSpace(rune(line[i-1])) {
+				starts = append(starts, i)
+			}
+		}
+	}
+	if len(starts) <= 1 {
+		return []string{line}
+	}
+	out := make([]string, 0, len(starts))
+	for i, start := range starts {
+		end := len(line)
+		if i+1 < len(starts) {
+			end = starts[i+1]
+		}
+		if part := trimURIWrappingPunctuation(line[start:end]); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// normalizeSubscriptionLines 预处理多行节点文本：清理不可见字符、合并折行的 tsubasa://import/v1/ 续行、
+// 识别带前缀标签的 cns:// / tsubasa:// 行，以及同一行中以空白分隔的多条自定义 URI。
+func normalizeSubscriptionLines(text string) []string {
+	cleanedText := cleanCustomURIText(text)
+	rawLines := strings.FieldsFunc(cleanedText, func(r rune) bool { return r == '\n' || r == '\r' })
+	merged := make([]string, 0, len(rawLines))
+	for _, rawLine := range rawLines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		if len(merged) > 0 && isTsubasaImportV1URI(merged[len(merged)-1]) && !isCompleteTsubasaImportV1(merged[len(merged)-1]) && isBase64ContinuationLine(line) {
+			merged[len(merged)-1] += line
+			continue
+		}
+		if extracted, ok := extractCustomProtocolURI(line); ok {
+			merged = append(merged, splitMultipleCustomURIsOnLine(extracted)...)
+			continue
+		}
+		merged = append(merged, line)
+	}
+	return merged
 }
 
 func parseCustomBool(raw string) (bool, bool) {
@@ -40,7 +214,7 @@ func parseCustomBool(raw string) (bool, bool) {
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {
-	compact := strings.Join(strings.Fields(s), "")
+	compact := strings.Join(strings.Fields(cleanCustomURIText(s)), "")
 	if compact == "" {
 		return nil, errors.New("empty base64")
 	}
@@ -55,6 +229,149 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("invalid base64")
+}
+
+func safePercentUnescape(s string) string {
+	if s == "" {
+		return ""
+	}
+	if decoded, err := url.PathUnescape(s); err == nil {
+		return decoded
+	}
+	return s
+}
+
+func safeQueryUnescape(s string) string {
+	if s == "" {
+		return ""
+	}
+	if decoded, err := url.QueryUnescape(s); err == nil {
+		return decoded
+	}
+	return s
+}
+
+func parseLenientQuery(rawQuery string) url.Values {
+	if rawQuery == "" {
+		return url.Values{}
+	}
+	if q, err := url.ParseQuery(rawQuery); err == nil {
+		return q
+	}
+	q := url.Values{}
+	for _, pair := range strings.Split(rawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(pair, "=")
+		key := safeQueryUnescape(k)
+		if key == "" {
+			continue
+		}
+		val := ""
+		if hasEq {
+			val = safeQueryUnescape(v)
+		}
+		q.Add(key, val)
+	}
+	return q
+}
+
+// parseLenientSchemeURL 解析 cns:// 或 tsubasa:// 链接。
+// 优先使用标准 url.Parse；若密码或 #fragment 中含未编码的 % / @ / 空格导致 url.Parse 报错，则按语义安全拆解。
+func parseLenientSchemeURL(raw, expectedScheme string) (userInfo, hostPort, rawQuery, fragment string, err error) {
+	trimmed := strings.TrimSpace(cleanCustomURIText(raw))
+	prefix := strings.ToLower(expectedScheme) + "://"
+	if !strings.HasPrefix(strings.ToLower(trimmed), prefix) {
+		return "", "", "", "", fmt.Errorf("not a %s:// URI", expectedScheme)
+	}
+	if u, perr := url.Parse(trimmed); perr == nil && strings.EqualFold(u.Scheme, expectedScheme) && u.Host != "" {
+		if u.User != nil {
+			userInfo = u.User.Username()
+			if suffix, ok := u.User.Password(); ok {
+				userInfo += ":" + suffix
+			}
+		}
+		return userInfo, u.Host, u.RawQuery, u.Fragment, nil
+	}
+
+	rest := trimmed[len(prefix):]
+	if hashIdx := strings.IndexByte(rest, '#'); hashIdx >= 0 {
+		fragment = safePercentUnescape(rest[hashIdx+1:])
+		rest = rest[:hashIdx]
+	}
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		rawQuery = rest[qIdx+1:]
+		rest = rest[:qIdx]
+	}
+	if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+		rest = rest[:slashIdx]
+	}
+	authority := strings.TrimSpace(rest)
+	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+		userInfo = safePercentUnescape(authority[:atIdx])
+		hostPort = strings.TrimSpace(authority[atIdx+1:])
+	} else {
+		hostPort = authority
+	}
+	if hostPort == "" {
+		return "", "", "", "", fmt.Errorf("%s URI missing host", expectedScheme)
+	}
+	return userInfo, hostPort, rawQuery, fragment, nil
+}
+
+// normalizeTsubasaPortRange 校验并规范化端口跳跃范围，规则与 NekoBox TsubasaPortInput.range 对齐：
+// 必须为 "start-end" 且 1 <= start < end <= 65535；非法值（如单端口或起止相等）返回 ok=false。
+func normalizeTsubasaPortRange(raw string) (normalized string, startPort int, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", 0, false
+	}
+	startStr, endStr, hasDash := strings.Cut(trimmed, "-")
+	if !hasDash {
+		return "", 0, false
+	}
+	start, err1 := strconv.Atoi(strings.TrimSpace(startStr))
+	end, err2 := strconv.Atoi(strings.TrimSpace(endStr))
+	if err1 != nil || err2 != nil || start < 1 || start > 65535 || end <= start || end > 65535 {
+		return "", 0, false
+	}
+	return fmt.Sprintf("%d-%d", start, end), start, true
+}
+
+// parseTsubasaEndpoint 解析 host:port 或 host:start-end（含 IPv6 方括号形式）。
+func parseTsubasaEndpoint(raw string) (host string, port int, inlineRange string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", 0, "", errors.New("empty server endpoint")
+	}
+	var portPart string
+	if strings.HasPrefix(trimmed, "[") {
+		closeIdx := strings.IndexByte(trimmed, ']')
+		if closeIdx <= 1 || closeIdx+1 >= len(trimmed) || trimmed[closeIdx+1] != ':' {
+			return "", 0, "", fmt.Errorf("invalid IPv6 endpoint %q", raw)
+		}
+		host = strings.TrimSpace(trimmed[1:closeIdx])
+		portPart = strings.TrimSpace(trimmed[closeIdx+2:])
+	} else {
+		colon := strings.LastIndexByte(trimmed, ':')
+		if colon <= 0 || colon+1 >= len(trimmed) {
+			return "", 0, "", fmt.Errorf("server must be host:port: %q", raw)
+		}
+		host = strings.TrimSpace(trimmed[:colon])
+		portPart = strings.TrimSpace(trimmed[colon+1:])
+	}
+	if host == "" {
+		return "", 0, "", fmt.Errorf("missing host in %q", raw)
+	}
+	if normRange, start, ok := normalizeTsubasaPortRange(portPart); ok {
+		return host, start, normRange, nil
+	}
+	p, perr := strconv.Atoi(portPart)
+	if perr != nil || p < 1 || p > 65535 {
+		return "", 0, "", fmt.Errorf("invalid port %q", portPart)
+	}
+	return host, p, "", nil
 }
 
 // parseCNSHeadersParam 解析 cns:// 的 headers 查询参数：
@@ -97,45 +414,52 @@ func parseCNSHeadersParam(raw string) (map[string]string, error) {
 	return headers, nil
 }
 
-// parseCNSURI 解析 cns:// 分享链接，字段对齐 mihomo-Alpha 的 CnsOption：
+// parseCNSURI 解析 cns:// 分享链接，字段对齐 mihomo-Alpha 的 CnsOption 与 NekoBox CnsFmt：
 //
-//	cns://[password@]server:port[?key=Meng&flag=httpUDP&udp=1&host=camouflage.example&headers=...]#name
+//	cns://[password@]server[:port][?key=Meng&flag=httpUDP&udp=1&host=camouflage.example&headers=...]#name
 func parseCNSURI(raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	u, err := url.Parse(trimmed)
+	password, hostPort, rawQuery, fragment, err := parseLenientSchemeURL(raw, "cns")
 	if err != nil {
 		return nil, fmt.Errorf("invalid cns URI: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "cns") {
-		return nil, fmt.Errorf("not a cns:// URI: %q", u.Scheme)
-	}
-	if u.Host == "" {
-		return nil, errors.New("cns URI missing host")
-	}
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil || host == "" {
-		return nil, fmt.Errorf("cns URI server must be host:port: %q", u.Host)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("invalid cns port: %q", portStr)
+
+	var (
+		host string
+		port int
+	)
+	if h, portStr, splitErr := net.SplitHostPort(hostPort); splitErr == nil {
+		if h == "" {
+			return nil, fmt.Errorf("cns URI missing host: %q", hostPort)
+		}
+		p, perr := strconv.Atoi(strings.TrimSpace(portStr))
+		if perr != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid cns port: %q", portStr)
+		}
+		host = h
+		port = p
+	} else {
+		// 兼容省略端口的 cns://[pw@]host 写法，默认端口与 NekoBox CnsFmt 保持一致（23333）
+		candidate := strings.TrimSpace(hostPort)
+		if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
+			candidate = strings.TrimSpace(candidate[1 : len(candidate)-1])
+		} else if strings.Contains(candidate, ":") {
+			return nil, fmt.Errorf("cns URI server must be host:port: %q", hostPort)
+		}
+		if candidate == "" {
+			return nil, errors.New("cns URI missing host")
+		}
+		host = candidate
+		port = defaultCNSPort
 	}
 
-	q := u.Query()
-	password := ""
-	if u.User != nil {
-		password = u.User.Username()
-		if suffix, ok := u.User.Password(); ok {
-			password += ":" + suffix
-		}
-	}
+	q := parseLenientQuery(rawQuery)
 	if password == "" {
 		password = q.Get("password")
 	}
 
-	name := strings.TrimSpace(u.Fragment)
+	name := strings.TrimSpace(fragment)
 	if name == "" {
-		name = u.Host
+		name = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 
 	proxy := map[string]any{
@@ -261,16 +585,22 @@ type tsubasaImportV1Payload struct {
 	Password       string   `json:"password"`
 	FEC            *bool    `json:"fec,omitempty"`
 	Obfs           *bool    `json:"obfs,omitempty"`
+	ObfsPrefix     string   `json:"obfsPrefix,omitempty"`
 	Paths          int      `json:"paths,omitempty"`
 	PortRange      string   `json:"portRange,omitempty"`
 	PortHopSeconds int      `json:"portHopSeconds,omitempty"`
+	Transport      string   `json:"transport,omitempty"`
+	SNI            string   `json:"sni,omitempty"`
+	Look           string   `json:"look,omitempty"`
+	Via            string   `json:"via,omitempty"`
+	IP             string   `json:"ip,omitempty"`
 }
 
 // parseTsubasaURI 解析 tsubasa 分享链接，同时支持：
-//  1. 一键部署导入链接（deploy/install.sh）：tsubasa://import/v1/<base64url>
+//  1. 一键部署 / NekoBox 导入链接：tsubasa://import/v1/<base64url>
 //  2. 标准订阅链接（subscribe/subscribe.go）：tsubasa://PASSWORD@host:port?transport=...&obfs=tls&sni=...&look=...&via=...&ip=...#Name
 func parseTsubasaURI(raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(cleanCustomURIText(raw))
 	if strings.HasPrefix(strings.ToLower(trimmed), "tsubasa://import/v1/") {
 		return parseTsubasaImportV1URI(trimmed)
 	}
@@ -287,25 +617,59 @@ func parseTsubasaImportV1URI(trimmed string) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid tsubasa import/v1 base64: %w", err)
 	}
-	var payload tsubasaImportV1Payload
+	var payload map[string]any
 	if err := json.Unmarshal(rawJSON, &payload); err != nil {
 		return nil, fmt.Errorf("invalid tsubasa import/v1 JSON: %w", err)
 	}
-	if len(payload.Servers) == 0 {
+
+	servers := proxyStringSliceField(payload, "servers")
+	if len(servers) == 0 {
+		// 兼容单 server + port 写法
+		if s := proxyStringField(payload, "server"); s != "" {
+			if p := proxyIntField(payload, "port"); p > 0 {
+				servers = []string{net.JoinHostPort(s, strconv.Itoa(p))}
+			}
+		}
+	}
+	if len(servers) == 0 {
 		return nil, errors.New("tsubasa import/v1 missing servers")
 	}
-	host, portStr, err := net.SplitHostPort(strings.TrimSpace(payload.Servers[0]))
-	if err != nil || host == "" {
-		return nil, fmt.Errorf("tsubasa import/v1 invalid server %q", payload.Servers[0])
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("tsubasa import/v1 invalid port %q", portStr)
+	host, port, inlineRange, err := parseTsubasaEndpoint(servers[0])
+	if err != nil {
+		return nil, fmt.Errorf("tsubasa import/v1 invalid server %q: %w", servers[0], err)
 	}
 
-	name := strings.TrimSpace(payload.Name)
+	extraMap := map[string]any{}
+	switch rawExtra := payload["extra"].(type) {
+	case map[string]any:
+		extraMap = rawExtra
+	case string:
+		if strings.TrimSpace(rawExtra) != "" {
+			_ = json.Unmarshal([]byte(rawExtra), &extraMap)
+		}
+	}
+
+	lookupStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v := proxyStringField(payload, k); v != "" {
+				return v
+			}
+			if v := proxyStringField(extraMap, k); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	lookupInt := func(keys ...string) int {
+		if n := proxyIntFieldAny(payload, keys...); n > 0 {
+			return n
+		}
+		return proxyIntFieldAny(extraMap, keys...)
+	}
+
+	name := strings.TrimSpace(proxyStringField(payload, "name"))
 	if name == "" {
-		name = payload.Servers[0]
+		name = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 
 	proxy := map[string]any{
@@ -313,62 +677,71 @@ func parseTsubasaImportV1URI(trimmed string) (map[string]any, error) {
 		"type":   "tsubasa",
 		"server": host,
 		"port":   port,
+		"udp":    true,
 	}
-	if payload.Password != "" {
-		proxy["password"] = payload.Password
+	if pw := proxyStringField(payload, "password"); pw != "" {
+		proxy["password"] = pw
 	}
-	if len(payload.Servers) > 1 {
-		servers := make([]any, 0, len(payload.Servers))
-		for _, s := range payload.Servers {
-			servers = append(servers, s)
+	if len(servers) > 1 {
+		list := make([]any, 0, len(servers))
+		for _, s := range servers {
+			list = append(list, s)
 		}
-		proxy["servers"] = servers
+		proxy["servers"] = list
 	}
-	if payload.FEC != nil {
-		proxy["fec"] = *payload.FEC
+	if fecVal, ok := proxyBoolField(payload, "fec"); ok {
+		proxy["fec"] = fecVal
 	}
-	if payload.Obfs != nil {
-		proxy["obfs"] = *payload.Obfs
+	if obfsVal, ok := proxyBoolField(payload, "obfs"); ok {
+		proxy["obfs"] = obfsVal
+	} else if obfsStr := strings.ToLower(proxyStringField(payload, "obfs")); obfsStr != "" && obfsStr != "none" {
+		proxy["obfs"] = true
+		proxy["obfs-prefix"] = obfsStr
 	}
-	if payload.Paths > 0 {
-		proxy["paths"] = payload.Paths
+	if obfsPrefix := strings.ToLower(lookupStr("obfsPrefix", "obfs-prefix")); obfsPrefix != "" && obfsPrefix != "none" {
+		proxy["obfs-prefix"] = obfsPrefix
 	}
-	if pr := strings.TrimSpace(payload.PortRange); pr != "" {
-		proxy["port-range"] = pr
+	if paths := lookupInt("paths"); paths > 0 {
+		proxy["paths"] = paths
 	}
-	if payload.PortHopSeconds > 0 {
-		proxy["port-hop"] = payload.PortHopSeconds
+	rawRange := firstNonEmpty(lookupStr("portRange", "port-range"), inlineRange)
+	if normRange, _, ok := normalizeTsubasaPortRange(rawRange); ok {
+		proxy["port-range"] = normRange
+	}
+	if hop := lookupInt("portHopSeconds", "port-hop", "port-hop-seconds", "portHop"); hop > 0 {
+		proxy["port-hop"] = hop
+	}
+	if transport := strings.ToLower(lookupStr("transport")); transport != "" && transport != "udp" {
+		proxy["transport"] = transport
+	}
+	if sni := lookupStr("sni"); sni != "" {
+		proxy["sni"] = sni
+	}
+	if look := strings.ToLower(lookupStr("look")); look != "" {
+		proxy["look"] = look
+	}
+	if via := lookupStr("via"); via != "" {
+		proxy["via"] = via
+	}
+	if ip := lookupStr("ip"); ip != "" {
+		proxy["ip"] = ip
 	}
 	return proxy, nil
 }
 
 func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
-	u, err := url.Parse(trimmed)
+	password, hostPort, rawQuery, fragment, err := parseLenientSchemeURL(trimmed, "tsubasa")
 	if err != nil {
 		return nil, fmt.Errorf("invalid tsubasa URI: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "tsubasa") {
-		return nil, fmt.Errorf("not a tsubasa:// URI: %q", u.Scheme)
-	}
-	if u.Host == "" {
-		return nil, errors.New("tsubasa URI missing host")
-	}
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil || host == "" {
-		return nil, fmt.Errorf("tsubasa URI server must be host:port: %q", u.Host)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("invalid tsubasa port: %q", portStr)
+	host, port, inlineRange, err := parseTsubasaEndpoint(hostPort)
+	if err != nil {
+		return nil, fmt.Errorf("tsubasa URI %w", err)
 	}
 
-	q := u.Query()
-	password := ""
-	if u.User != nil {
-		password = u.User.Username()
-		if suffix, ok := u.User.Password(); ok {
-			password += ":" + suffix
-		}
+	q := parseLenientQuery(rawQuery)
+	if password == "" {
+		password = q.Get("password")
 	}
 
 	transport := strings.ToLower(strings.TrimSpace(q.Get("transport")))
@@ -386,13 +759,22 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 		return nil, errors.New("tsubasa: via is not supported over transport=tcp")
 	}
 
-	obfsPrefix := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
-	switch obfsPrefix {
-	case "", "none", "tls":
+	obfsRaw := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
+	obfs := false
+	obfsPrefix := ""
+	switch obfsRaw {
+	case "", "none", "0", "false", "no", "off":
+		obfs = false
+	case "tls", "1", "true", "yes", "on":
+		obfs = true
+		obfsPrefix = "tls"
 	default:
-		return nil, fmt.Errorf("tsubasa: bad obfs %q", obfsPrefix)
+		return nil, fmt.Errorf("tsubasa: bad obfs %q", obfsRaw)
 	}
-	obfs := obfsPrefix != "" && obfsPrefix != "none"
+	if explicitPrefix := strings.ToLower(strings.TrimSpace(firstNonEmpty(q.Get("obfs-prefix"), q.Get("obfsPrefix")))); explicitPrefix != "" && explicitPrefix != "none" {
+		obfs = true
+		obfsPrefix = explicitPrefix
+	}
 
 	sni := q.Get("sni")
 	look := strings.ToLower(strings.TrimSpace(q.Get("look")))
@@ -415,9 +797,9 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 		return nil, fmt.Errorf("tsubasa: bad look %q", look)
 	}
 
-	name := strings.TrimSpace(u.Fragment)
+	name := strings.TrimSpace(fragment)
 	if name == "" {
-		name = u.Host
+		name = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 
 	proxy := map[string]any{
@@ -425,6 +807,7 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 		"type":   "tsubasa",
 		"server": host,
 		"port":   port,
+		"udp":    true,
 	}
 	if password != "" {
 		proxy["password"] = password
@@ -448,8 +831,9 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 	if ip := strings.TrimSpace(q.Get("ip")); ip != "" {
 		proxy["ip"] = ip
 	}
-	if pr := strings.TrimSpace(firstNonEmpty(q.Get("port-range"), q.Get("portRange"))); pr != "" {
-		proxy["port-range"] = pr
+	rawRange := strings.TrimSpace(firstNonEmpty(q.Get("port-range"), q.Get("portRange"), inlineRange))
+	if normRange, _, ok := normalizeTsubasaPortRange(rawRange); ok {
+		proxy["port-range"] = normRange
 	}
 	if hopStr := strings.TrimSpace(firstNonEmpty(q.Get("port-hop"), q.Get("port-hop-seconds"), q.Get("portHopSeconds"))); hopStr != "" {
 		if hop, err := strconv.Atoi(strings.TrimSuffix(hopStr, "s")); err == nil && hop > 0 {
@@ -471,11 +855,37 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 }
 
 // encodeTsubasaURI 将 Clash 风格的 tsubasa 节点编码为 tsubasa:// 分享链接。
-// 含有 NekoBox/v2rayN 一键部署参数（port-range/port-hop/fec/paths/多 servers）且无标准 URI 专属参数时，
-// 导出为 tsubasa://import/v1/<base64url>；否则导出为与 tsubasa/subscribe.Node.URI() 一致的标准 URI。
+// 无标准 URI 专属参数（transport!=udp/sni/look/via/ip）时默认导出为 NekoBox 可直接识别的 tsubasa://import/v1/<base64url>；
+// 含标准 URI 专属参数时导出为与 tsubasa/subscribe.Node.URI() 一致的标准 URI。
 func encodeTsubasaURI(proxy map[string]any) (string, error) {
+	return encodeTsubasaURIWithMode(proxy, false)
+}
+
+// encodeTsubasaURIWithMode 在 forceImportV1=true（面向 NekoBox 族订阅）时始终导出 tsubasa://import/v1/<base64url>，
+// 并将 transport / obfsPrefix / sni / look / via / ip 一并写入 JSON 载荷（NekoBox TsubasaFmt 会保留全部额外引擎字段）。
+func encodeTsubasaURIWithMode(proxy map[string]any, forceImportV1 bool) (string, error) {
 	server := proxyStringField(proxy, "server")
 	port := proxyIntField(proxy, "port")
+	rawPortRange := firstNonEmpty(proxyStringField(proxy, "port-range"), proxyStringField(proxy, "portRange"))
+	portRange, rangeStartPort, hasValidRange := normalizeTsubasaPortRange(rawPortRange)
+	servers := proxyStringSliceField(proxy, "servers")
+
+	if (server == "" || port <= 0) && len(servers) > 0 {
+		if h, p, inlineRange, err := parseTsubasaEndpoint(servers[0]); err == nil {
+			if server == "" {
+				server = h
+			}
+			if port <= 0 {
+				port = p
+			}
+			if !hasValidRange && inlineRange != "" {
+				portRange, rangeStartPort, hasValidRange = normalizeTsubasaPortRange(inlineRange)
+			}
+		}
+	}
+	if port <= 0 && hasValidRange {
+		port = rangeStartPort
+	}
 	if server == "" || port <= 0 {
 		return "", errors.New("tsubasa proxy missing server or port")
 	}
@@ -491,12 +901,11 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 	look := strings.ToLower(proxyStringField(proxy, "look"))
 	via := proxyStringField(proxy, "via")
 	ip := proxyStringField(proxy, "ip")
-	portRange := firstNonEmpty(proxyStringField(proxy, "port-range"), proxyStringField(proxy, "portRange"))
 	portHopSeconds := proxyIntFieldAny(proxy, "port-hop", "port-hop-seconds", "portHopSeconds", "portHop")
 	paths := proxyIntField(proxy, "paths")
 	fecVal, hasFEC := proxyBoolField(proxy, "fec")
 	obfsVal, hasObfsBool := proxyBoolField(proxy, "obfs")
-	obfsPrefix := strings.ToLower(proxyStringField(proxy, "obfs-prefix"))
+	obfsPrefix := strings.ToLower(firstNonEmpty(proxyStringField(proxy, "obfs-prefix"), proxyStringField(proxy, "obfsPrefix")))
 	if !hasObfsBool {
 		if obfsStr := strings.ToLower(proxyStringField(proxy, "obfs")); obfsStr != "" && obfsStr != "none" {
 			obfsVal = true
@@ -506,12 +915,10 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 			}
 		}
 	}
-	servers := proxyStringSliceField(proxy, "servers")
 
-	hasImportV1Fields := portRange != "" || portHopSeconds > 0 || hasFEC || paths > 0 || len(servers) > 1
 	hasStandardOnlyFields := (transport != "" && transport != "udp") || sni != "" || look != "" || via != "" || ip != ""
 
-	if hasImportV1Fields && !hasStandardOnlyFields {
+	if forceImportV1 || !hasStandardOnlyFields {
 		if len(servers) == 0 {
 			servers = []string{hostPort}
 		}
@@ -529,6 +936,24 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 		}
 		if hasObfsBool {
 			payload.Obfs = &obfsVal
+		}
+		if obfsPrefix != "" && obfsPrefix != "none" {
+			payload.ObfsPrefix = obfsPrefix
+		}
+		if transport != "" && transport != "udp" {
+			payload.Transport = transport
+		}
+		if sni != "" {
+			payload.SNI = sni
+		}
+		if look != "" {
+			payload.Look = look
+		}
+		if via != "" {
+			payload.Via = via
+		}
+		if ip != "" {
+			payload.IP = ip
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
@@ -591,12 +1016,16 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 // encodeCustomProxyURI 编码自定义扩展协议（cns / tsubasa）为 URI。
 // 非扩展协议返回 ("", false, nil)。
 func encodeCustomProxyURI(proxy map[string]any) (string, bool, error) {
+	return encodeCustomProxyURIMode(proxy, false)
+}
+
+func encodeCustomProxyURIMode(proxy map[string]any, preferTsubasaImportV1 bool) (string, bool, error) {
 	switch strings.ToLower(proxyStringField(proxy, "type")) {
 	case "cns":
 		uri, err := encodeCNSURI(proxy)
 		return uri, true, err
 	case "tsubasa":
-		uri, err := encodeTsubasaURI(proxy)
+		uri, err := encodeTsubasaURIWithMode(proxy, preferTsubasaImportV1)
 		return uri, true, err
 	default:
 		return "", false, nil
@@ -604,7 +1033,7 @@ func encodeCustomProxyURI(proxy map[string]any) (string, bool, error) {
 }
 
 func hasCustomProtocolURILine(text string) bool {
-	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' }) {
+	for _, line := range normalizeSubscriptionLines(text) {
 		if isCustomProtocolURI(line) {
 			return true
 		}
@@ -614,7 +1043,7 @@ func hasCustomProtocolURILine(text string) bool {
 
 // decodeSubscriptionTextIfBase64 若文本为 base64 编码的 URI 列表（含 cns:// 或 tsubasa://），返回解码文本。
 func decodeSubscriptionTextIfBase64(text string) (string, bool) {
-	trimmed := strings.TrimSpace(text)
+	trimmed := strings.TrimSpace(cleanCustomURIText(text))
 	if trimmed == "" || strings.Contains(trimmed, "://") {
 		return text, false
 	}
@@ -631,7 +1060,7 @@ func decodeSubscriptionTextIfBase64(text string) (string, bool) {
 
 // parseSubscriptionURIs 解析明文或 base64 订阅文本，在 proxyparser.ParseSubscription 基础上扩展支持 cns:// 与 tsubasa://。
 func parseSubscriptionURIs(content string) ([]map[string]any, error) {
-	text := strings.TrimSpace(content)
+	text := strings.TrimSpace(cleanCustomURIText(content))
 	if text == "" {
 		return nil, errors.New("empty subscription content")
 	}
@@ -646,11 +1075,7 @@ func parseSubscriptionURIs(content string) ([]map[string]any, error) {
 
 	var result []map[string]any
 	var firstErr error
-	for _, rawLine := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' }) {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
-			continue
-		}
+	for _, line := range normalizeSubscriptionLines(text) {
 		var (
 			node map[string]any
 			err  error
@@ -683,7 +1108,7 @@ func parseSubscriptionURIs(content string) ([]map[string]any, error) {
 
 // preprocessSubscription 统一封装订阅预处理，扩展支持包含 cns:// 或 tsubasa:// 的明文/base64 订阅。
 func preprocessSubscription(body []byte) ([]map[string]any, proxyparser.ContentKind, []byte, error) {
-	rawText := strings.TrimSpace(string(body))
+	rawText := strings.TrimSpace(cleanCustomURIText(string(body)))
 	if decoded, ok := decodeSubscriptionTextIfBase64(rawText); ok {
 		proxies, err := parseSubscriptionURIs(decoded)
 		if err == nil && len(proxies) > 0 {
@@ -701,6 +1126,10 @@ func preprocessSubscription(body []byte) ([]map[string]any, proxyparser.ContentK
 
 // produceURISubscriptionWithCustomProtocols 在 uri / v2ray 输出模式下合并 cns / tsubasa 与其他协议节点。
 func produceURISubscriptionWithCustomProtocols(proxies []substore.Proxy, clientType string, opts *substore.ProduceOptions) (string, bool, error) {
+	return produceURISubscriptionWithCustomProtocolsMode(proxies, clientType, opts, false)
+}
+
+func produceURISubscriptionWithCustomProtocolsMode(proxies []substore.Proxy, clientType string, opts *substore.ProduceOptions, preferTsubasaImportV1 bool) (string, bool, error) {
 	lowerType := strings.ToLower(strings.TrimSpace(clientType))
 	if lowerType != "uri" && lowerType != "v2ray" {
 		return "", false, nil
@@ -725,7 +1154,7 @@ func produceURISubscriptionWithCustomProtocols(proxies []substore.Proxy, clientT
 
 	lines := make([]string, 0, len(proxies))
 	for _, p := range proxies {
-		if encoded, ok, cerr := encodeCustomProxyURI(map[string]any(p)); ok {
+		if encoded, ok, cerr := encodeCustomProxyURIMode(map[string]any(p), preferTsubasaImportV1); ok {
 			if cerr == nil && encoded != "" {
 				lines = append(lines, encoded)
 			}
@@ -781,12 +1210,25 @@ func proxyIntField(m map[string]any, key string) int {
 	switch x := v.(type) {
 	case int:
 		return x
+	case int32:
+		return int(x)
 	case int64:
+		return int(x)
+	case uint:
+		return int(x)
+	case uint32:
+		return int(x)
+	case uint64:
+		return int(x)
+	case float32:
 		return int(x)
 	case float64:
 		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
 	case string:
-		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(x), "s"))
 		return n
 	default:
 		return 0
@@ -810,6 +1252,12 @@ func proxyBoolField(m map[string]any, key string) (bool, bool) {
 	switch x := v.(type) {
 	case bool:
 		return x, true
+	case int:
+		return x != 0, true
+	case int64:
+		return x != 0, true
+	case float64:
+		return x != 0, true
 	case string:
 		return parseCustomBool(x)
 	default:

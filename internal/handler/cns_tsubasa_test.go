@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -8,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"miaomiaowu/internal/auth"
 
 	"github.com/MMWOrg/mmwX-plugins/proxyparser"
 	"github.com/MMWOrg/mmwX-plugins/proxyparser/substore"
@@ -277,5 +281,158 @@ func TestMixedSubscriptionWithCNSAndTsubasa(t *testing.T) {
 				t.Fatalf("v2ray 解码后与 uri 不一致:\ngot:  %s\nwant: %s", string(decoded), uriOut)
 			}
 		})
+	}
+}
+
+func TestParseWrappedLabeledAndLenientCustomURIs(t *testing.T) {
+	rawJSON := `{"v":1,"name":"ts-wrap","servers":["203.0.113.10:30000-30063"],"password":"pw1","fec":"true","obfs":true,"paths":"4","portHopSeconds":"30","extra":{"transport":"udp","sni":"example.com"}}`
+	b64 := base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+	mid := len(b64) / 2
+	// 模拟终端复制折行、带标题/前缀、BOM 与特殊字符 fragment
+	pasted := strings.Join([]string{
+		"=== 导入链接（NekoBox-Tsubasa / 喵喵屋 通用，含密码请勿外发）===",
+		"\uFEFFTsubasa: tsubasa://import/v1/" + b64[:mid],
+		b64[mid:],
+		"- cns://p@ss@203.0.113.10:23333?key=Meng&flag=httpUDP&udp=1&host=m.baidu.com#香港 100%",
+		"CNS 备用: cns://203.0.113.11?key=Host#默认端口",
+		"tsubasa://pw2@203.0.113.12:40000-40100?obfs=true&port-hop=25#标准带范围",
+	}, "\n")
+
+	nodes, err := ParseV2raySubscription(pasted)
+	if err != nil {
+		t.Fatalf("ParseV2raySubscription 失败: %v", err)
+	}
+	if len(nodes) != 4 {
+		t.Fatalf("期望 4 个节点，got=%d (%#v)", len(nodes), nodes)
+	}
+	if nodes[0]["type"] != "tsubasa" || nodes[0]["port"] != 30000 || nodes[0]["port-range"] != "30000-30063" || nodes[0]["port-hop"] != 30 || nodes[0]["paths"] != 4 {
+		t.Fatalf("折行 import/v1 解析异常: %#v", nodes[0])
+	}
+	if nodes[1]["type"] != "cns" || nodes[1]["password"] != "p@ss" || nodes[1]["name"] != "香港 100%" {
+		t.Fatalf("含特殊字符 cns 解析异常: %#v", nodes[1])
+	}
+	if nodes[2]["type"] != "cns" || nodes[2]["server"] != "203.0.113.11" || nodes[2]["port"] != defaultCNSPort {
+		t.Fatalf("省略端口 cns 解析异常: %#v", nodes[2])
+	}
+	if nodes[3]["type"] != "tsubasa" || nodes[3]["port"] != 40000 || nodes[3]["port-range"] != "40000-40100" || nodes[3]["obfs"] != true || nodes[3]["port-hop"] != 25 {
+		t.Fatalf("标准 obfs=true + 范围端口 tsubasa 解析异常: %#v", nodes[3])
+	}
+}
+
+func TestHandleParseURIsEndpointCNSAndTsubasa(t *testing.T) {
+	rawJSON := `{"v":1,"name":"ts-http","servers":["203.0.113.10:30000"],"password":"secret","fec":true,"obfs":false,"paths":4,"portRange":"30000-30063","portHopSeconds":30}`
+	uriTsubasa := "tsubasa://import/v1/" + base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+	uriCNS := "cns://pw@203.0.113.10:23333?key=Meng&flag=httpUDP&udp=1&host=m.baidu.com#cns-http"
+
+	body, _ := json.Marshal(map[string]any{
+		"content": uriTsubasa + "\n" + uriCNS,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/nodes/parse-uris", bytes.NewReader(body))
+	req = req.WithContext(auth.ContextWithUsername(req.Context(), "admin"))
+	rec := httptest.NewRecorder()
+
+	h := &nodesHandler{}
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/admin/nodes/parse-uris 状态码异常: got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Proxies []map[string]any `json:"proxies"`
+		Count   int              `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应 JSON 失败: %v", err)
+	}
+	if resp.Count != 2 || len(resp.Proxies) != 2 {
+		t.Fatalf("期望 2 个节点，got=%d (%#v)", resp.Count, resp.Proxies)
+	}
+	if resp.Proxies[0]["type"] != "tsubasa" || resp.Proxies[1]["type"] != "cns" {
+		t.Fatalf("节点类型不匹配: %#v", resp.Proxies)
+	}
+}
+
+// NekoBox ?t=auto 对任意形态的 tsubasa 节点（极简 YAML、仅 port-range 无 port、或带 transport/sni）都必须输出 import/v1。
+func TestNekoBoxAutoSubscriptionAlwaysEmitsImportV1ForTsubasa(t *testing.T) {
+	yamlData := []byte(`proxies:
+  - name: cns-1
+    type: cns
+    server: 203.0.113.10
+    port: 23333
+    password: pw
+    key: Meng
+    flag: httpUDP
+    udp: true
+    headers:
+      Host: m.baidu.com
+  - name: ts-minimal
+    type: tsubasa
+    server: 203.0.113.10
+    port: 15300
+    password: pw1
+    obfs: true
+  - name: ts-range-only
+    type: tsubasa
+    server: 203.0.113.10
+    port-range: "30000-30063"
+    port-hop: 30
+    password: pw2
+  - name: ts-tcp-sni
+    type: tsubasa
+    server: 203.0.113.10
+    port: 443
+    password: pw3
+    transport: tcp
+    obfs: true
+    sni: www.bing.com
+`)
+	req := httptest.NewRequest(http.MethodGet, "/api/clash/subscribe?t=auto", nil)
+	req.Header.Set("User-Agent", "NekoBox/Android/1.4.2 (Prefer ClashMeta Format)")
+	if got := resolveClientType(req); got != "v2ray" {
+		t.Fatalf("NekoBox ?t=auto 应识别为 v2ray，got=%q", got)
+	}
+	if !isNekoBoxSubscriptionRequest(req) {
+		t.Fatalf("isNekoBoxSubscriptionRequest 应返回 true")
+	}
+
+	h := &SubscriptionHandler{}
+	out, err := h.convertSubscriptionWithOptions(context.Background(), yamlData, "v2ray", true)
+	if err != nil {
+		t.Fatalf("convertSubscriptionWithOptions 失败: %v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(string(out))
+	if err != nil {
+		t.Fatalf("输出不是有效 base64: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(decoded)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("期望 4 条 URI（1 cns + 3 tsubasa），got=%d:\n%s", len(lines), string(decoded))
+	}
+	if !strings.HasPrefix(lines[0], "cns://") {
+		t.Fatalf("第 1 条应为 cns://，got=%s", lines[0])
+	}
+	for i := 1; i < 4; i++ {
+		if !strings.HasPrefix(lines[i], "tsubasa://import/v1/") {
+			t.Fatalf("第 %d 条 tsubasa 必须为 NekoBox 可解析的 tsubasa://import/v1/，got=%s", i+1, lines[i])
+		}
+		node, perr := ParseProxyURL(lines[i])
+		if perr != nil {
+			t.Fatalf("第 %d 条 tsubasa import/v1 无法回读: %v (%s)", i+1, perr, lines[i])
+		}
+		if node["type"] != "tsubasa" || proxyIntField(node, "port") <= 0 {
+			t.Fatalf("第 %d 条回读字段缺失: %#v", i+1, node)
+		}
+	}
+	// 验证第 4 条（transport=tcp + sni）在 import/v1 JSON 中保留了 transport 和 sni
+	raw4, err := decodeBase64Flexible(strings.TrimPrefix(lines[3], "tsubasa://import/v1/"))
+	if err != nil {
+		t.Fatalf("解码第 4 条失败: %v", err)
+	}
+	var payload4 tsubasaImportV1Payload
+	if err := json.Unmarshal(raw4, &payload4); err != nil {
+		t.Fatalf("解析第 4 条 JSON 失败: %v (%s)", err, raw4)
+	}
+	if payload4.Transport != "tcp" || payload4.SNI != "www.bing.com" {
+		t.Fatalf("第 4 条应保留 transport/sni: %s", raw4)
 	}
 }

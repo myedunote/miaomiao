@@ -846,7 +846,7 @@ func (h *SubscriptionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	} else if clientType == "" || clientType == "clash" || clientType == "clashmeta" {
 		data = filterSnellV6FromClashYAML(data)
 	} else if clientType != "clash-to-shadowrocket" {
-		convertedData, err := h.convertSubscription(r.Context(), data, clientType)
+		convertedData, err := h.convertSubscriptionWithOptions(r.Context(), data, clientType, isNekoBoxSubscriptionRequest(r))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("failed to convert subscription for client %s: %w", clientType, err))
 			return
@@ -1463,7 +1463,7 @@ func (h *SubscriptionHandler) serveTokenInvalidResponse(w http.ResponseWriter, r
 
 	// 如果指定了客户端类型且不是clash/clashmeta/clash-to-shadowrocket，进行转换
 	if clientType != "" && clientType != "clash" && clientType != "clashmeta" && clientType != "clash-to-shadowrocket" {
-		convertedData, err := h.convertSubscription(r.Context(), data, clientType)
+		convertedData, err := h.convertSubscriptionWithOptions(r.Context(), data, clientType, isNekoBoxSubscriptionRequest(r))
 		if err != nil {
 			// 转换失败，记录日志但继续返回YAML
 			logger.Info("[Token Invalid] 转换失败", "client_type", clientType, "error", err)
@@ -1528,6 +1528,10 @@ func (h *SubscriptionHandler) runPostFetchScript(ctx context.Context, script str
 
 // convertSubscription converts a YAML subscription file to the specified client format.
 func (h *SubscriptionHandler) convertSubscription(ctx context.Context, yamlData []byte, clientType string) ([]byte, error) {
+	return h.convertSubscriptionWithOptions(ctx, yamlData, clientType, false)
+}
+
+func (h *SubscriptionHandler) convertSubscriptionWithOptions(ctx context.Context, yamlData []byte, clientType string, preferTsubasaImportV1 bool) ([]byte, error) {
 	// 使用 yaml.Node 解析, 解决值前导零的问题
 	var rootNode yaml.Node
 	if err := yaml.Unmarshal(yamlData, &rootNode); err != nil {
@@ -1596,12 +1600,17 @@ func (h *SubscriptionHandler) convertSubscription(ctx context.Context, yamlData 
 
 	// 调用Produce方法生成转换后的节点, 传入完整配置供需要的 Producer 使用（如 Stash）
 	// 获取系统配置以获取客户端兼容模式设置
-	systemConfig, _ := h.repo.GetSystemConfig(ctx)
+	var clientCompatMode bool
+	if h.repo != nil {
+		if systemConfig, cfgErr := h.repo.GetSystemConfig(ctx); cfgErr == nil {
+			clientCompatMode = systemConfig.ClientCompatibilityMode
+		}
+	}
 	opts := &substore.ProduceOptions{
 		FullConfig:              config,
-		ClientCompatibilityMode: systemConfig.ClientCompatibilityMode,
+		ClientCompatibilityMode: clientCompatMode,
 	}
-	if customOut, handled, cerr := produceURISubscriptionWithCustomProtocols(proxies, clientType, opts); handled {
+	if customOut, handled, cerr := produceURISubscriptionWithCustomProtocolsMode(proxies, clientType, opts, preferTsubasaImportV1); handled {
 		if cerr != nil {
 			return nil, fmt.Errorf("failed to produce subscription: %w", cerr)
 		}

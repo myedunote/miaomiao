@@ -2922,23 +2922,21 @@ function NodesPage() {
       return
     }
 
-    // 逐行：URI 行与 Surge INI 行(含 snell)统一交后端 proxyparser 解析
+    // 逐行：URI 行、base64 订阅块、折行的 tsubasa://import/v1/ 与 Surge INI 行统一交后端解析
     const lines = input
-      .split('\n')
-      .map((l) => l.trim())
+      .split(/\r?\n/)
+      .map((l) => l.replace(/[\uFEFF\u200B-\u200D\u2060]/g, '').trim())
       .filter(
         (l) =>
           l && !l.startsWith('#') && !l.startsWith(';') && !l.startsWith('[')
       )
-    const uriLines: string[] = lines.filter(
-      (l) => l.includes('://') || l.includes('=')
-    )
 
+    let parseErrorMessage = ''
     // 统一交后端解析
-    if (uriLines.length > 0) {
+    if (lines.length > 0) {
       try {
         const resp = await api.post('/api/admin/nodes/parse-uris', {
-          content: uriLines.join('\n'),
+          content: lines.join('\n'),
           force_node_skip_cert: forceNodeSkipCert,
         })
         const data = resp.data as { proxies?: ClashProxy[] }
@@ -2961,9 +2959,15 @@ function NodesPage() {
             tag: manualTag.trim() || '手动输入',
           })
         }
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        toast.error(`URI 解析失败: ${msg}`)
+      } catch (e: any) {
+        const backendErr = e?.response?.data?.error
+        parseErrorMessage =
+          typeof backendErr === 'string' && backendErr.trim()
+            ? backendErr.trim()
+            : e instanceof Error
+              ? e.message
+              : String(e)
+        toast.error(`URI 解析失败: ${parseErrorMessage}`)
       }
     }
 
@@ -2971,7 +2975,7 @@ function NodesPage() {
     setCurrentTag('manual') // 手动输入
     if (parsed.length > 0) {
       toast.success(`成功解析 ${parsed.length} 个节点`)
-    } else {
+    } else if (!parseErrorMessage) {
       toast.error('未能解析任何有效节点')
     }
   }
