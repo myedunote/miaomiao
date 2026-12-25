@@ -57,6 +57,46 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return nil, errors.New("invalid base64")
 }
 
+// parseCNSHeadersParam 解析 cns:// 的 headers 查询参数：
+// 兼容 NekoBox/mihomo 的按行 "Key: Value" 文本，以及历史版本写出的 JSON 对象。
+func parseCNSHeadersParam(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			return nil, fmt.Errorf("invalid cns headers JSON: %w", err)
+		}
+		headers := make(map[string]string, len(parsed))
+		for k, v := range parsed {
+			if strings.TrimSpace(k) == "" || v == nil {
+				continue
+			}
+			headers[k] = fmt.Sprintf("%v", v)
+		}
+		return headers, nil
+	}
+	headers := map[string]string{}
+	for _, line := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:idx])
+		v := strings.TrimSpace(line[idx+1:])
+		if k != "" {
+			headers[k] = v
+		}
+	}
+	return headers, nil
+}
+
 // parseCNSURI 解析 cns:// 分享链接，字段对齐 mihomo-Alpha 的 CnsOption：
 //
 //	cns://[password@]server:port[?key=Meng&flag=httpUDP&udp=1&host=camouflage.example&headers=...]#name
@@ -122,9 +162,9 @@ func parseCNSURI(raw string) (map[string]any, error) {
 
 	headers := map[string]any{}
 	if headersRaw := strings.TrimSpace(q.Get("headers")); headersRaw != "" {
-		var parsed map[string]string
-		if err := json.Unmarshal([]byte(headersRaw), &parsed); err != nil {
-			return nil, fmt.Errorf("invalid cns headers JSON: %w", err)
+		parsed, err := parseCNSHeadersParam(headersRaw)
+		if err != nil {
+			return nil, err
 		}
 		for k, v := range parsed {
 			if strings.TrimSpace(k) != "" {
@@ -194,27 +234,20 @@ func encodeCNSURI(proxy map[string]any) (string, error) {
 		}
 	}
 	if headers := proxyStringMapField(proxy, "headers"); len(headers) > 0 {
-		if len(headers) == 1 {
-			for k, v := range headers {
-				if strings.EqualFold(k, "Host") {
-					q.Set("host", v)
-				} else {
-					b, _ := json.Marshal(headers)
-					q.Set("headers", string(b))
-				}
-			}
+		keys := make([]string, 0, len(headers))
+		for k := range headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) == 1 && strings.EqualFold(keys[0], "Host") {
+			q.Set("host", headers[keys[0]])
 		} else {
-			keys := make([]string, 0, len(headers))
-			for k := range headers {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			ordered := make(map[string]string, len(headers))
+			// NekoBox 的 parseCns 用 HttpPatch.parseHeaders 解析,只认按行 "Key: Value" 文本
+			lines := make([]string, 0, len(keys))
 			for _, k := range keys {
-				ordered[k] = headers[k]
+				lines = append(lines, k+": "+headers[k])
 			}
-			b, _ := json.Marshal(ordered)
-			q.Set("headers", string(b))
+			q.Set("headers", strings.Join(lines, "\n"))
 		}
 	}
 	u.RawQuery = q.Encode()
@@ -304,7 +337,7 @@ func parseTsubasaImportV1URI(trimmed string) (map[string]any, error) {
 		proxy["port-range"] = pr
 	}
 	if payload.PortHopSeconds > 0 {
-		proxy["port-hop-seconds"] = payload.PortHopSeconds
+		proxy["port-hop"] = payload.PortHopSeconds
 	}
 	return proxy, nil
 }
@@ -418,9 +451,9 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 	if pr := strings.TrimSpace(firstNonEmpty(q.Get("port-range"), q.Get("portRange"))); pr != "" {
 		proxy["port-range"] = pr
 	}
-	if hopStr := strings.TrimSpace(firstNonEmpty(q.Get("port-hop-seconds"), q.Get("portHopSeconds"), q.Get("port-hop"))); hopStr != "" {
+	if hopStr := strings.TrimSpace(firstNonEmpty(q.Get("port-hop"), q.Get("port-hop-seconds"), q.Get("portHopSeconds"))); hopStr != "" {
 		if hop, err := strconv.Atoi(strings.TrimSuffix(hopStr, "s")); err == nil && hop > 0 {
-			proxy["port-hop-seconds"] = hop
+			proxy["port-hop"] = hop
 		}
 	}
 	if fecRaw := q.Get("fec"); fecRaw != "" {
@@ -438,7 +471,7 @@ func parseTsubasaStandardURI(trimmed string) (map[string]any, error) {
 }
 
 // encodeTsubasaURI 将 Clash 风格的 tsubasa 节点编码为 tsubasa:// 分享链接。
-// 含有 NekoBox/v2rayN 一键部署参数（port-range/port-hop-seconds/fec/paths/多 servers）且无标准 URI 专属参数时，
+// 含有 NekoBox/v2rayN 一键部署参数（port-range/port-hop/fec/paths/多 servers）且无标准 URI 专属参数时，
 // 导出为 tsubasa://import/v1/<base64url>；否则导出为与 tsubasa/subscribe.Node.URI() 一致的标准 URI。
 func encodeTsubasaURI(proxy map[string]any) (string, error) {
 	server := proxyStringField(proxy, "server")
@@ -459,10 +492,7 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 	via := proxyStringField(proxy, "via")
 	ip := proxyStringField(proxy, "ip")
 	portRange := firstNonEmpty(proxyStringField(proxy, "port-range"), proxyStringField(proxy, "portRange"))
-	portHopSeconds := proxyIntField(proxy, "port-hop-seconds")
-	if portHopSeconds == 0 {
-		portHopSeconds = proxyIntField(proxy, "portHopSeconds")
-	}
+	portHopSeconds := proxyIntFieldAny(proxy, "port-hop", "port-hop-seconds", "portHopSeconds", "portHop")
 	paths := proxyIntField(proxy, "paths")
 	fecVal, hasFEC := proxyBoolField(proxy, "fec")
 	obfsVal, hasObfsBool := proxyBoolField(proxy, "obfs")
@@ -761,6 +791,15 @@ func proxyIntField(m map[string]any, key string) int {
 	default:
 		return 0
 	}
+}
+
+func proxyIntFieldAny(m map[string]any, keys ...string) int {
+	for _, key := range keys {
+		if n := proxyIntField(m, key); n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 func proxyBoolField(m map[string]any, key string) (bool, bool) {

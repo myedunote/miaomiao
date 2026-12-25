@@ -2,6 +2,10 @@ package handler
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -76,7 +80,7 @@ func TestParseAndRoundTripTsubasaImportV1URI(t *testing.T) {
 	if node["type"] != "tsubasa" || node["name"] != "tsubasa-jp" || node["server"] != "203.0.113.10" || node["port"] != 30000 {
 		t.Fatalf("基础字段不匹配: %#v", node)
 	}
-	if node["password"] != "my-secret" || node["fec"] != true || node["obfs"] != true || node["paths"] != 4 || node["port-range"] != "30000-50000" || node["port-hop-seconds"] != 30 {
+	if node["password"] != "my-secret" || node["fec"] != true || node["obfs"] != true || node["paths"] != 4 || node["port-range"] != "30000-50000" || node["port-hop"] != 30 {
 		t.Fatalf("import/v1 字段不匹配: %#v", node)
 	}
 
@@ -91,8 +95,117 @@ func TestParseAndRoundTripTsubasaImportV1URI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("往返解析 import/v1 失败: %v", err)
 	}
-	if back["port-range"] != "30000-50000" || back["port-hop-seconds"] != 30 || back["paths"] != 4 || back["fec"] != true {
+	if back["port-range"] != "30000-50000" || back["port-hop"] != 30 || back["paths"] != 4 || back["fec"] != true {
 		t.Fatalf("import/v1 往返不一致: %#v", back)
+	}
+}
+
+// install.sh 导出的 YAML 节点用 mihomo 的 port-hop 字段名；导出给 NekoBox 时必须映射为 portHopSeconds。
+func TestEncodeTsubasaURIMihomoYAMLPortHop(t *testing.T) {
+	node := map[string]any{
+		"name": "tsubasa", "type": "tsubasa", "server": "203.0.113.10", "port": 30000,
+		"password": "pw", "udp": true, "fec": true, "obfs": true, "paths": 4,
+		"port-range": "30000-30063", "port-hop": 30,
+	}
+	encoded, err := encodeTsubasaURI(node)
+	if err != nil {
+		t.Fatalf("encodeTsubasaURI 失败: %v", err)
+	}
+	if !strings.HasPrefix(encoded, "tsubasa://import/v1/") {
+		t.Fatalf("期望 import/v1，got=%s", encoded)
+	}
+	raw, err := decodeBase64Flexible(strings.TrimPrefix(encoded, "tsubasa://import/v1/"))
+	if err != nil {
+		t.Fatalf("解码 import/v1 失败: %v", err)
+	}
+	var payload tsubasaImportV1Payload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("解析 import/v1 JSON 失败: %v (%s)", err, raw)
+	}
+	if payload.PortHopSeconds != 30 || payload.PortRange != "30000-30063" || payload.Paths != 4 || payload.FEC == nil || !*payload.FEC || payload.Obfs == nil || !*payload.Obfs {
+		t.Fatalf("import/v1 载荷不完整: %s", raw)
+	}
+}
+
+// cns:// 多 header 必须按 NekoBox HttpPatch.parseHeaders 能识别的 "Key: Value" 行文本编码，同时仍能解析 JSON 旧格式。
+func TestEncodeCNSHeadersLineFormat(t *testing.T) {
+	node := map[string]any{
+		"name": "cns", "type": "cns", "server": "203.0.113.10", "port": 23333,
+		"password": "pw", "key": "Meng", "flag": "httpUDP", "udp": true,
+		"headers": map[string]any{"Host": "m.baidu.com", "X-Alpha": "1"},
+	}
+	encoded, err := encodeCNSURI(node)
+	if err != nil {
+		t.Fatalf("encodeCNSURI 失败: %v", err)
+	}
+	u, err := url.Parse(encoded)
+	if err != nil {
+		t.Fatalf("解析编码结果失败: %v", err)
+	}
+	rawHeaders := u.Query().Get("headers")
+	if rawHeaders != "Host: m.baidu.com\nX-Alpha: 1" {
+		t.Fatalf("headers 应为按行文本，got=%q (uri=%s)", rawHeaders, encoded)
+	}
+	back, err := ParseProxyURL(encoded)
+	if err != nil {
+		t.Fatalf("往返解析失败 (%s): %v", encoded, err)
+	}
+	headers := back["headers"].(map[string]any)
+	if headers["Host"] != "m.baidu.com" || headers["X-Alpha"] != "1" {
+		t.Fatalf("headers 往返不一致: %#v", headers)
+	}
+
+	legacy := "cns://pw@203.0.113.10:23333?headers=" + url.QueryEscape(`{"Host":"m.baidu.com","X-Alpha":"1"}`)
+	legacyNode, err := ParseProxyURL(legacy)
+	if err != nil {
+		t.Fatalf("旧 JSON headers 解析失败: %v", err)
+	}
+	legacyHeaders := legacyNode["headers"].(map[string]any)
+	if legacyHeaders["Host"] != "m.baidu.com" || legacyHeaders["X-Alpha"] != "1" {
+		t.Fatalf("旧 JSON headers 解析结果不对: %#v", legacyHeaders)
+	}
+}
+
+// NekoBox 的 ?t=auto 必须走 base64 URI 列表，cns:// 与 tsubasa://import/v1/ 均按其解析器能识别的格式输出。
+func TestNekoBoxAutoSubscriptionOutput(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/clash/subscribe?t=auto", nil)
+	req.Header.Set("User-Agent", "NekoBox/Android/1.4.2 (Prefer ClashMeta Format)")
+	if got := resolveClientType(req); got != "v2ray" {
+		t.Fatalf("NekoBox UA 应识别为 v2ray，got=%q", got)
+	}
+
+	proxies := []substore.Proxy{
+		{"name": "cns", "type": "cns", "server": "203.0.113.10", "port": 23333, "password": "pw", "key": "Meng", "flag": "httpUDP", "udp": true, "headers": map[string]any{"Host": "m.baidu.com"}},
+		{"name": "tsubasa", "type": "tsubasa", "server": "203.0.113.10", "port": 30000, "password": "pw2", "fec": true, "obfs": true, "paths": 4, "port-range": "30000-30063", "port-hop": 30},
+	}
+	out, handled, err := produceURISubscriptionWithCustomProtocols(proxies, "v2ray", &substore.ProduceOptions{})
+	if err != nil || !handled {
+		t.Fatalf("produce v2ray 失败: handled=%v err=%v", handled, err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(out)
+	if err != nil {
+		t.Fatalf("v2ray 输出不是有效 base64: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(decoded)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("期望 2 行 URI，got=%d: %s", len(lines), decoded)
+	}
+	if !strings.HasPrefix(lines[0], "cns://") || !strings.Contains(lines[0], "host=m.baidu.com") {
+		t.Fatalf("cns URI 不符合预期: %s", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], "tsubasa://import/v1/") {
+		t.Fatalf("tsubasa URI 必须是 NekoBox 支持的 import/v1: %s", lines[1])
+	}
+	raw, err := decodeBase64Flexible(strings.TrimPrefix(lines[1], "tsubasa://import/v1/"))
+	if err != nil {
+		t.Fatalf("解码 tsubasa import/v1 失败: %v", err)
+	}
+	var payload tsubasaImportV1Payload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("解析 tsubasa import/v1 JSON 失败: %v (%s)", err, raw)
+	}
+	if payload.PortRange != "30000-30063" || payload.PortHopSeconds != 30 || payload.Paths != 4 {
+		t.Fatalf("tsubasa import/v1 缺少跳跃参数: %s", raw)
 	}
 }
 

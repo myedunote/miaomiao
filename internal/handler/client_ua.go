@@ -33,6 +33,9 @@ var clientUARules = []clientUARule{
 	{[]string{"v2ray", "v2box"}, "v2ray"},
 	// Happ(Android / 桌面),UA 形如 `Happ/3.26.1`:归到 base64 URI 列表,那是兼容面最广的格式
 	{[]string{"happ/"}, "v2ray"},
+	// NekoBox 的 UA 形如 `NekoBox/Android/1.4.2 (Prefer ClashMeta Format)`,含 "clash" 子串 → 必须排在 Clash 之前。
+	// 其 Clash YAML 解析器没有 tsubasa 分支,只有 URI 列表能同时导入 cns:// 与 tsubasa://import/v1/。
+	{[]string{"nekobox"}, "v2ray"},
 	// Clash 系放最后兜底:mihomo / Clash.Meta / clash-verge / ClashforWindows 都归到这里
 	{[]string{"mihomo", "clash"}, "clash"},
 }

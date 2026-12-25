@@ -854,11 +854,11 @@ export default function URI_Producer(): Producer {
                     if (entries.length === 1 && entries[0][0].toLowerCase() === 'host') {
                         cnsParams.push(`host=${encodeURIComponent(String(entries[0][1]))}`);
                     } else if (entries.length > 0) {
-                        const obj: Record<string, string> = {};
-                        for (const [k, v] of entries) {
-                            obj[k] = String(v);
-                        }
-                        cnsParams.push(`headers=${encodeURIComponent(JSON.stringify(obj))}`);
+                        const lines = entries
+                            .slice()
+                            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                            .map(([k, v]) => `${k}: ${String(v)}`);
+                        cnsParams.push(`headers=${encodeURIComponent(lines.join('\n'))}`);
                     }
                 }
                 const cnsHost = String(proxy.server || '').includes(':') && !String(proxy.server || '').startsWith('[')
@@ -874,7 +874,14 @@ export default function URI_Producer(): Producer {
                     : String(proxy.server || '');
                 const hostPort = `${tHost}:${proxy.port}`;
                 const portRange = proxy['port-range'] || proxy.portRange || '';
-                const portHopSeconds = Number(proxy['port-hop-seconds'] ?? proxy.portHopSeconds ?? 0) || 0;
+                const portHopSeconds =
+                    Number(
+                        proxy['port-hop'] ??
+                            proxy['port-hop-seconds'] ??
+                            proxy.portHopSeconds ??
+                            proxy.portHop ??
+                            0,
+                    ) || 0;
                 const paths = Number(proxy.paths ?? 0) || 0;
                 const hasFEC = typeof proxy.fec === 'boolean';
                 const servers = Array.isArray(proxy.servers) ? proxy.servers.map(String) : [];
