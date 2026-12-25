@@ -48,7 +48,7 @@ docker run -d \
   -v $(pwd)/mmw-data:/app/data \
   -v $(pwd)/subscribes:/app/subscribes \
   -v $(pwd)/rule_templates:/app/rule_templates \
-  ghcr.io/iluobei/miaomiaowu:latest
+  ghcr.io/myedunote/miaomiao:latest
 ```
 
 参数说明：
@@ -60,7 +60,7 @@ docker run -d \
 
 更新镜像后可执行：
 ```bash
-docker pull ghcr.io/iluobei/miaomiaowu:latest
+docker pull ghcr.io/myedunote/miaomiao:latest
 docker stop miaomiaowu && docker rm miaomiaowu
 ```
 然后按照上方命令重新启动服务。
@@ -74,7 +74,7 @@ version: '3.8'
 
 services:
   miaomiaowu:
-    image: ghcr.io/iluobei/miaomiaowu:latest
+    image: ghcr.io/myedunote/miaomiao:latest
     container_name: miaomiaowu
     restart: unless-stopped
     user: root
