@@ -26,6 +26,7 @@ const (
 
 // UpdateInfo contains version update information
 type UpdateInfo struct {
+	ImageManaged   bool   `json:"image_managed,omitempty"`
 	CurrentVersion string `json:"current_version"`
 	LatestVersion  string `json:"latest_version"`
 	HasUpdate      bool   `json:"has_update"`
@@ -87,6 +88,10 @@ func NewUpdateApplyHandler() http.Handler {
 			return
 		}
 
+		if info.ImageManaged {
+			writeUpdateError(w, http.StatusBadRequest, errors.New("请拉取最新镜像并重建容器"))
+			return
+		}
 		if !info.HasUpdate {
 			writeUpdateError(w, http.StatusBadRequest, errors.New("已是最新版本"))
 			return
@@ -181,6 +186,10 @@ func NewUpdateApplySSEHandler() http.Handler {
 			return
 		}
 
+		if info.ImageManaged {
+			sendProgress("error", 0, "请拉取最新镜像并重建容器")
+			return
+		}
 		if !info.HasUpdate {
 			sendProgress("error", 0, "已是最新版本")
 			return
@@ -258,6 +267,9 @@ func NewUpdateApplySSEHandler() http.Handler {
 
 // checkLatestVersion fetches the latest release info from GitHub
 func checkLatestVersion() (*UpdateInfo, error) {
+	if os.Getenv("MMW_IMAGE_MANAGED") == "1" {
+		return &UpdateInfo{CurrentVersion: version.Version, ImageManaged: true}, nil
+	}
 	url := fmt.Sprintf(githubAPIURL, githubRepo)
 	logger.Debug("[系统更新] 检查更新", "url", url)
 

@@ -2922,13 +2922,15 @@ function NodesPage() {
       return
     }
 
-    // 逐行：URI 行、base64 订阅块、折行的 tsubasa://import/v1/ 与 Surge INI 行统一交后端解析
+    // 保留 [标签] 和 Markdown 链接，避免把它们当作 INI 分区标题丢弃。
+    const customScheme = /(?:tsubasa|cns)\\?:\/\//i
     const lines = input
       .split(/\r?\n/)
       .map((l) => l.replace(/[\uFEFF\u200B-\u200D\u2060]/g, '').trim())
       .filter(
         (l) =>
-          l && !l.startsWith('#') && !l.startsWith(';') && !l.startsWith('[')
+          l && !l.startsWith('#') && !l.startsWith(';') &&
+          (!l.startsWith('[') || customScheme.test(l))
       )
 
     let parseErrorMessage = ''
@@ -2940,7 +2942,13 @@ function NodesPage() {
           force_node_skip_cert: forceNodeSkipCert,
         })
         const data = resp.data as { proxies?: ClashProxy[] }
-        for (const clashNode of data.proxies || []) {
+        if (!Array.isArray(data?.proxies)) {
+          throw new Error('解析接口未返回节点列表，请检查服务版本和反向代理配置')
+        }
+        if (!data.proxies.length && customScheme.test(input)) {
+          throw new Error('未识别到 CNS 或 Tsubasa 链接，请确认链接完整且已启动支持这两种协议的镜像')
+        }
+        for (const clashNode of data.proxies) {
           const proxyNode: ProxyNode = {
             name: clashNode.name || '未知',
             type: clashNode.type || 'unknown',
@@ -3669,6 +3677,8 @@ function NodesPage() {
                         <Textarea
                           placeholder={`vmess://eyJwcyI6IuWPsOa5vualviIsImFkZCI6ImV4YW1wbGUuY29tIiwicG9ydCI6IjQ0MyIsImlkIjoidXVpZCIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0bHMiOiJ0bHMifQ==
 vless://uuid@example.com:443?type=ws&security=tls&path=/websocket#VLESS节点
+cns://password@example.com:23333#CNS
+tsubasa://import/v1/...
 
 # 支持 Clash YAML 格式:
 - name: 节点1

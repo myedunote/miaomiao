@@ -11,6 +11,7 @@ import "github.com/MMWOrg/mmwX-plugins/proxyparser"
 
 // ParseProxyURL 解析单个代理 URI,返回 clash 风格字段的 map。
 func ParseProxyURL(uri string) (map[string]any, error) {
+	uri = unescapeCustomScheme(uri)
 	if isCNSURI(uri) {
 		return parseCNSURI(uri)
 	}

@@ -104,6 +104,7 @@ const CLIENT_TYPES = [
   // auto:后端按 User-Agent 判断客户端下发对应格式(internal/handler/client_ua.go),一条链接通吃,
   // 认不出时回落 Clash YAML
   { type: 'auto', name: 'Auto（自动识别）', icon: autoIcon },
+  { type: 'nekobox', name: 'NekoBox', icon: v2rayIcon },
   // 官方客户端 MeowX:格式与 Clash 相同(后端 client_ua.go 把 t=meowx 当 clash)
   { type: 'meowx', name: 'MeowX', icon: meowxIcon },
   { type: 'clash', name: 'Clash', icon: clashIcon },

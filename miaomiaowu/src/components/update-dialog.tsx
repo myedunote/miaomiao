@@ -77,6 +77,7 @@ interface UpdateDialogProps {
 }
 
 interface UpdateInfo {
+  image_managed?: boolean
   current_version: string
   latest_version: string
   has_update: boolean
@@ -220,6 +221,12 @@ export function UpdateDialog({ open, onOpenChange }: UpdateDialogProps) {
             <div className='text-center py-8'>
               <RefreshCw className='size-8 animate-spin mx-auto mb-3 text-primary' />
               <p className='text-sm text-muted-foreground'>正在检查更新...</p>
+            </div>
+          ) : updateInfo?.image_managed ? (
+            <div className='space-y-2 text-sm'>
+              <p>当前使用 Docker 镜像内置版本 v{updateInfo.current_version}。</p>
+              <p>请拉取最新镜像并重建容器。使用 Docker Compose 时，在部署目录执行</p>
+              <code className='block rounded bg-muted p-3'>docker compose up -d --pull always miaomiaowu</code>
             </div>
           ) : updateInfo?.has_update ? (
             <div className='space-y-4'>

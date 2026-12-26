@@ -214,6 +214,11 @@ func (s *subscriptionEndpoint) authorizeRequest(w http.ResponseWriter, r *http.R
 }
 
 func (h *SubscriptionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 相同的 Auto 链接可能返回 Clash YAML 或 NekoBox URI 列表。
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("t")), "auto") {
+		w.Header().Add("Vary", "User-Agent")
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	if rejectBlockedSubscriptionUA(w, r) {
 		return
 	}
@@ -2518,6 +2523,7 @@ func (h *SubscriptionHandler) generateFromTemplate(ctx context.Context, username
 		normalizeProxyFields(proxyConfig)
 		// 确保节点名称正确（使用数据库中的名称）
 		proxyConfig["name"] = node.NodeName
+		completeTsubasaEndpoint(proxyConfig)
 		// 残缺节点(缺 type/server/port)不发:一个就能让 mihomo 整份订阅加载失败
 		if missing := clashProxyMissingFields(proxyConfig); len(missing) > 0 {
 			logger.Warn("[模板生成] 节点 clash 配置残缺,本次不下发", "node_id", node.ID, "node", node.NodeName, "missing", missing)
@@ -2764,6 +2770,7 @@ func (h *SubscriptionHandler) generateFromSelectedTags(ctx context.Context, user
 		}
 		normalizeProxyFields(proxyConfig)
 		proxyConfig["name"] = node.NodeName
+		completeTsubasaEndpoint(proxyConfig)
 		// 残缺节点(缺 type/server/port)不发:一个就能让 mihomo 整份订阅加载失败
 		if missing := clashProxyMissingFields(proxyConfig); len(missing) > 0 {
 			logger.Warn("[标签动态生成] 节点 clash 配置残缺,本次不下发", "node_id", node.ID, "node", node.NodeName, "missing", missing)

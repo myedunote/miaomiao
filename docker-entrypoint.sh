@@ -26,21 +26,25 @@ mkdir -p /app/data /app/subscribes /app/rule_templates
 echo "Fixing permissions for mounted volumes..."
 chown -R appuser:appuser /app/data /app/subscribes /app/rule_templates
 
-# Check if an updated binary exists in the data directory (from in-app update)
+# A previous in-app update can leave a different server and embedded UI in the volume.
 UPDATED_SERVER="/app/data/server"
 ORIGINAL_SERVER="/app/server"
 
-if [ -f "$UPDATED_SERVER" ] && [ -x "$UPDATED_SERVER" ]; then
-    echo "Found updated server binary at $UPDATED_SERVER, using it..."
-    SERVER_BINARY="$UPDATED_SERVER"
+SERVER_BINARY="$ORIGINAL_SERVER"
+if [ "${MMW_USE_DATA_SERVER:-0}" = "1" ]; then
+    if [ -f "$UPDATED_SERVER" ] && [ -x "$UPDATED_SERVER" ]; then
+        SERVER_BINARY="$UPDATED_SERVER"
+    fi
 else
-    echo "Using original server binary..."
-    SERVER_BINARY="$ORIGINAL_SERVER"
+    export MMW_IMAGE_MANAGED=1
+    if [ -f "$UPDATED_SERVER" ]; then
+        echo "Ignoring persisted server binary at $UPDATED_SERVER (image-managed deployment)"
+    fi
 fi
 
 # Set DOCKER environment variable for in-app update detection
 export DOCKER=1
 
 # Use gosu to drop privileges and run the application as appuser
-echo "Starting application as appuser..."
+echo "Starting server binary $SERVER_BINARY as appuser..."
 exec gosu appuser "$SERVER_BINARY"

@@ -65,6 +65,10 @@ docker stop miaomiaowu && docker rm miaomiaowu
 ```
 然后按照上方命令重新启动服务。
 
+镜像默认运行自带的 `/app/server`。以前通过应用内更新下载的 `/app/data/server` 会保留在数据卷中，默认不再加载。使用 Docker Compose 时可执行 `docker compose up -d --pull always miaomiaowu` 更新并重建容器。启动日志应显示 `Starting server binary /app/server`。只有需要恢复旧版应用内更新行为时才设置 `MMW_USE_DATA_SERVER=1`，该模式可能运行不支持 CNS 和 Tsubasa 的旧程序。
+
+在节点管理中可直接粘贴 `cns://`、`tsubasa://` 或 `tsubasa://import/v1/` 链接。使用支持 Tsubasa 的 NekoBox 时可复制 Auto 订阅。如果客户端自定义了 User-Agent 或代理改写了该请求头，请在复制菜单里选 NekoBox，固定输出兼容的 URI 列表。
+
 #### Docker Compose 部署
 
 创建 `docker-compose.yml` 文件：

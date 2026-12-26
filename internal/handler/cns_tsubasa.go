@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -18,6 +19,16 @@ import (
 )
 
 const defaultCNSPort = 23333
+
+// 聊天工具复制的 Markdown 源文本可能把协议分隔符写成 cns\://。
+var escapedCustomScheme = regexp.MustCompile(`(?i)(cns|tsubasa)\\://`)
+
+func unescapeCustomScheme(text string) string {
+	if !strings.Contains(text, "\\://") {
+		return text
+	}
+	return escapedCustomScheme.ReplaceAllString(text, "$1://")
+}
 
 func cleanCustomURIText(s string) string {
 	return strings.Map(func(r rune) rune {
@@ -181,12 +192,12 @@ func splitMultipleCustomURIsOnLine(line string) []string {
 // normalizeSubscriptionLines 预处理多行节点文本：清理不可见字符、合并折行的 tsubasa://import/v1/ 续行、
 // 识别带前缀标签的 cns:// / tsubasa:// 行，以及同一行中以空白分隔的多条自定义 URI。
 func normalizeSubscriptionLines(text string) []string {
-	cleanedText := cleanCustomURIText(text)
+	cleanedText := unescapeCustomScheme(cleanCustomURIText(text))
 	rawLines := strings.FieldsFunc(cleanedText, func(r rune) bool { return r == '\n' || r == '\r' })
 	merged := make([]string, 0, len(rawLines))
 	for _, rawLine := range rawLines {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
 		if len(merged) > 0 && isTsubasaImportV1URI(merged[len(merged)-1]) && !isCompleteTsubasaImportV1(merged[len(merged)-1]) && isBase64ContinuationLine(line) {
@@ -196,6 +207,9 @@ func normalizeSubscriptionLines(text string) []string {
 		if extracted, ok := extractCustomProtocolURI(line); ok {
 			merged = append(merged, splitMultipleCustomURIsOnLine(extracted)...)
 			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			continue // Surge INI 分区标题
 		}
 		merged = append(merged, line)
 	}
@@ -861,14 +875,13 @@ func encodeTsubasaURI(proxy map[string]any) (string, error) {
 	return encodeTsubasaURIWithMode(proxy, false)
 }
 
-// encodeTsubasaURIWithMode 在 forceImportV1=true（面向 NekoBox 族订阅）时始终导出 tsubasa://import/v1/<base64url>，
-// 并将 transport / obfsPrefix / sni / look / via / ip 一并写入 JSON 载荷（NekoBox TsubasaFmt 会保留全部额外引擎字段）。
-func encodeTsubasaURIWithMode(proxy map[string]any, forceImportV1 bool) (string, error) {
-	server := proxyStringField(proxy, "server")
-	port := proxyIntField(proxy, "port")
+// 订阅预检查和 URI 编码必须用同一套规则解析 servers 和跳跃端口。
+func tsubasaEndpointFields(proxy map[string]any) (server string, port int, portRange string, servers []string) {
+	server = proxyStringField(proxy, "server")
+	port = proxyIntField(proxy, "port")
 	rawPortRange := firstNonEmpty(proxyStringField(proxy, "port-range"), proxyStringField(proxy, "portRange"))
 	portRange, rangeStartPort, hasValidRange := normalizeTsubasaPortRange(rawPortRange)
-	servers := proxyStringSliceField(proxy, "servers")
+	servers = proxyStringSliceField(proxy, "servers")
 
 	if (server == "" || port <= 0) && len(servers) > 0 {
 		if h, p, inlineRange, err := parseTsubasaEndpoint(servers[0]); err == nil {
@@ -886,6 +899,33 @@ func encodeTsubasaURIWithMode(proxy map[string]any, forceImportV1 bool) (string,
 	if port <= 0 && hasValidRange {
 		port = rangeStartPort
 	}
+	return server, port, portRange, servers
+}
+
+// 补齐 NekoBox 格式节点在 Clash 订阅中需要的字段，保留多地址和端口范围。
+func completeTsubasaEndpoint(proxy map[string]any) bool {
+	if !strings.EqualFold(proxyStringField(proxy, "type"), "tsubasa") {
+		return false
+	}
+	server, port, portRange, _ := tsubasaEndpointFields(proxy)
+	if server == "" || port <= 0 || port > 65535 {
+		return false
+	}
+	changed := false
+	if proxyStringField(proxy, "server") == "" || proxyIntField(proxy, "port") <= 0 {
+		proxy["server"], proxy["port"] = server, port
+		changed = true
+	}
+	if portRange != "" && proxyStringField(proxy, "port-range") == "" {
+		proxy["port-range"] = portRange
+		changed = true
+	}
+	return changed
+}
+
+// NekoBox 只识别 import/v1，额外引擎参数一并写入 JSON。
+func encodeTsubasaURIWithMode(proxy map[string]any, forceImportV1 bool) (string, error) {
+	server, port, portRange, servers := tsubasaEndpointFields(proxy)
 	if server == "" || port <= 0 {
 		return "", errors.New("tsubasa proxy missing server or port")
 	}

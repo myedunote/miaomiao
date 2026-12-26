@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -349,6 +351,67 @@ func TestHandleParseURIsEndpointCNSAndTsubasa(t *testing.T) {
 	}
 	if resp.Proxies[0]["type"] != "tsubasa" || resp.Proxies[1]["type"] != "cns" {
 		t.Fatalf("节点类型不匹配: %#v", resp.Proxies)
+	}
+}
+
+func TestParsePastedCustomLinks(t *testing.T) {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"name":"翼","servers":["example.org:443"]}`))
+	for _, content := range []string{
+		"[CNS] cns://pw@example.org:23333#CNS\n[翼](tsubasa://import/v1/" + payload + ")",
+		"cns\\://pw@example.org:23333#CNS\ntsubasa\\://import/v1/" + payload,
+	} {
+		nodes, err := ParseV2raySubscription(content)
+		if err != nil || len(nodes) != 2 || nodes[0]["name"] != "CNS" || nodes[1]["name"] != "翼" {
+			t.Errorf("粘贴分享链接: nodes=%v err=%v", nodes, err)
+		}
+	}
+}
+
+// 实际经过鉴权、静态文件检查和格式转换，防止有效节点在到达 URI 编码器前被丢弃。
+func TestNekoBoxAutoSubscriptionHTTP(t *testing.T) {
+	f := newSubFetchFixture(t)
+	path := filepath.Join(f.shortLink.subscriptionHandler.baseDir, "alice.yaml")
+	const config = `proxies:
+  - {name: CNS, type: cns, server: example.org, port: 23333, password: "p@ss"}
+  - {name: 翼, type: tsubasa, server: example.org, port: 443, transport: tcp, sni: example.org}
+  - {name: 跳跃, type: tsubasa, server: example.org, portRange: "30000-30063"}
+  - {name: 多地址, type: tsubasa, servers: ["example.org:444", "[2001:db8::1]:445"]}
+`
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const ua = "NekoBox/Android/1.4.2 (Prefer ClashMeta Format)"
+	for _, tc := range []struct {
+		handler    http.Handler
+		target, ua string
+	}{
+		{f.subEndpoint, "/api/clash/subscribe?filename=alice.yaml&t=auto&token=" + f.token, ua},
+		{f.shortLink, "/" + f.shortCode + "?t=auto", ua},
+		{f.shortLink, "/" + f.shortCode + "?t=nekobox", "custom"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		r.Header.Set("User-Agent", tc.ua)
+		w := httptest.NewRecorder()
+		tc.handler.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("订阅请求失败: %d %s", w.Code, w.Body.String())
+		}
+		raw, err := base64.StdEncoding.DecodeString(w.Body.String())
+		lines := strings.Split(string(raw), "\n")
+		if err != nil || len(lines) != 4 || !strings.HasPrefix(lines[0], "cns://") {
+			t.Fatalf("订阅缺少节点: %s err=%v", raw, err)
+		}
+		for i, server := range []string{"example.org:443", "example.org:30000", "example.org:444"} {
+			payload, ok := strings.CutPrefix(lines[i+1], "tsubasa://import/v1/")
+			data, err := base64.RawURLEncoding.DecodeString(payload)
+			var node tsubasaImportV1Payload
+			if !ok || err != nil || json.Unmarshal(data, &node) != nil || len(node.Servers) == 0 || node.Servers[0] != server {
+				t.Fatalf("不兼容 NekoBox 的 Tsubasa 链接: %s", lines[i+1])
+			}
+		}
+		if tc.ua == ua && !strings.Contains(w.Header().Get("Vary"), "User-Agent") {
+			t.Error("Auto 订阅应随客户端 UA 变化")
+		}
 	}
 }
 
