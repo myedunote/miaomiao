@@ -1,6 +1,6 @@
 # 妙妙屋 - 个人Clash订阅管理系统
 
-一个轻量级、易部署的Clash订阅管理系统，支持 Nezha、DStatus 和 Komari 探针获取流量信息，导入外部机场节点等功能。
+一个轻量级、易部署的Clash订阅管理系统，支持 Nezha、DStatus、Komari 和 CF-Server-Monitor 探针获取流量信息，导入外部机场节点等功能。
 
 ## 功能特性
 
@@ -26,6 +26,11 @@
 - [Nezha](https://github.com/naiba/nezha) 面板
 - [DStatus](https://github.com/DokiDoki1103/dstatus) 监控
 - [Komari](https://github.com/komari-monitor/komari) 面板
+- [CF-Server-Monitor](https://github.com/huilang-me/CF-Server-Monitor) 面板
+
+在「探针管理」选择 CF-Server-Monitor，填写 Worker 地址（如 `https://monitor.example.com`）或完整的 `/api/servers` 地址。前后端分离时请填写 API 所在域名。公开站点可留空口令。私有站点或需要读取隐藏服务器时，使用面板「安全设置」里的只读 App 访问口令，勿填写管理员密码或 Agent 的 API_SECRET。口令保存在本机 SQLite 数据库中，请使用 HTTPS 并妥善保管数据库及备份。
+
+点击「从面板同步」，核对服务器 ID、月流量（GB）和计算方式，补齐缺少的额度后保存。支持上下行总和、仅上行、仅下行和上下行取较大值。统计按服务器 ID 匹配，使用探针上报的当月累计流量。更改 Worker 地址时需重新输入口令。
 
 ### 体验[Demo](https://demo.miaomiaowu.net)  
 账户/密码: test / test123

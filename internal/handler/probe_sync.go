@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"miaomiaowu/internal/logger"
 	"math"
+	"miaomiaowu/internal/logger"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -26,8 +26,9 @@ type probeSyncHandler struct {
 }
 
 type probeSyncRequest struct {
-	ProbeType string `json:"probe_type"`
-	Address   string `json:"address"`
+	AppPassword *string `json:"app_password"`
+	ProbeType   string  `json:"probe_type"`
+	Address     string  `json:"address"`
 }
 
 type probeSyncServer struct {
@@ -74,6 +75,12 @@ func (h *probeSyncHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var servers []probeSyncServer
 	var err error
 
+	if probeType == storage.ProbeTypeCFSM {
+		if _, err := cfsmEndpoint(address); err != nil {
+			writeBadRequest(w, err.Error())
+			return
+		}
+	}
 	logger.Info("[探针同步] 开始获取探针信息", "type", probeType, "address", address)
 
 	switch probeType {
@@ -83,6 +90,8 @@ func (h *probeSyncHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		servers, err = h.fetchNezhaV0Servers(r.Context(), address)
 	case storage.ProbeTypeDstatus:
 		servers, err = h.fetchDstatusServers(r.Context(), address)
+	case storage.ProbeTypeCFSM:
+		servers, err = h.fetchCFSMServers(r.Context(), address, payload.AppPassword)
 	case storage.ProbeTypeKomari:
 		servers, err = h.fetchKomariServers(r.Context(), address)
 	default:

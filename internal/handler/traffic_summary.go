@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"miaomiaowu/internal/logger"
 	"math"
+	"miaomiaowu/internal/logger"
 	"net/http"
 	"net/url"
 	"os"
@@ -460,6 +460,8 @@ func (h *TrafficSummaryHandler) fetchTotals(ctx context.Context, username string
 		return h.fetchBatchSummary(ctx, cfg.Address, serverIDs)
 	case storage.ProbeTypeKomari:
 		return h.fetchKomariTotals(ctx, cfg)
+	case storage.ProbeTypeCFSM:
+		return h.fetchCFSMTotals(ctx, cfg)
 	default:
 		return 0, 0, 0, fmt.Errorf("unsupported probe type: %s", cfg.ProbeType)
 	}
@@ -518,6 +520,8 @@ func (h *TrafficSummaryHandler) fetchTotalsByServerIDs(ctx context.Context, serv
 		return h.fetchBatchSummary(ctx, cfg.Address, serverIDs)
 	case storage.ProbeTypeKomari:
 		return h.fetchKomariTotals(ctx, cfg)
+	case storage.ProbeTypeCFSM:
+		return h.fetchCFSMTotals(ctx, cfg)
 	default:
 		return 0, 0, 0, fmt.Errorf("unsupported probe type: %s", cfg.ProbeType)
 	}
@@ -1571,6 +1575,12 @@ func (h *TrafficSummaryHandler) fetchPerServerTraffic(ctx context.Context, cfg s
 		return h.fetchDstatusPerServer(ctx, cfg)
 	case storage.ProbeTypeKomari:
 		return h.fetchKomariPerServer(ctx, cfg)
+	case storage.ProbeTypeCFSM:
+		observed, err := h.cfsmCounters(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return buildPerServerResult(cfg.Servers, observed), nil
 	default:
 		return nil, nil
 	}
@@ -1864,7 +1874,7 @@ func normalizeServerID(id json.Number) string {
 	return raw
 }
 
-func buildPerServerResult(servers []storage.ProbeServer, observed map[string]struct{ NetIn, NetOut int64 }) []ServerTraffic {
+func buildPerServerResult(servers []storage.ProbeServer, observed map[string]probeCounters) []ServerTraffic {
 	var result []ServerTraffic
 	for _, srv := range servers {
 		id := strings.TrimSpace(srv.ServerID)
@@ -1876,21 +1886,7 @@ func buildPerServerResult(servers []storage.ProbeServer, observed map[string]str
 			continue
 		}
 
-		var used int64
-		switch strings.ToLower(strings.TrimSpace(srv.TrafficMethod)) {
-		case storage.TrafficMethodUp:
-			used = entry.NetOut
-		case storage.TrafficMethodDown:
-			used = entry.NetIn
-		default:
-			used = entry.NetIn + entry.NetOut
-		}
-		if used < 0 {
-			used = 0
-		}
-		if srv.MonthlyTrafficBytes > 0 && used > srv.MonthlyTrafficBytes {
-			used = srv.MonthlyTrafficBytes
-		}
+		used := probeServerUsage(srv, entry)
 
 		result = append(result, ServerTraffic{
 			Name:    srv.Name,
@@ -1899,4 +1895,25 @@ func buildPerServerResult(servers []storage.ProbeServer, observed map[string]str
 		})
 	}
 	return result
+}
+
+func probeServerUsage(srv storage.ProbeServer, entry probeCounters) int64 {
+	var used int64
+	switch strings.ToLower(strings.TrimSpace(srv.TrafficMethod)) {
+	case storage.TrafficMethodUp:
+		used = entry.NetOut
+	case storage.TrafficMethodDown:
+		used = entry.NetIn
+	case storage.TrafficMethodMax:
+		used = max(entry.NetIn, entry.NetOut)
+	default:
+		used = entry.NetIn + entry.NetOut
+	}
+	if used < 0 {
+		used = 0
+	}
+	if srv.MonthlyTrafficBytes > 0 && used > srv.MonthlyTrafficBytes {
+		used = srv.MonthlyTrafficBytes
+	}
+	return used
 }

@@ -59,6 +59,7 @@ type ServerForm = {
 
 type ProbeConfigResponse = {
   probe_type: string
+  has_app_password?: boolean
   address: string
   servers: Array<{
     id: number
@@ -78,6 +79,7 @@ const PROBE_TYPES = [
   { value: 'nezhav0', label: '哪吒 V0' },
   { value: 'dstatus', label: 'DStatus' },
   { value: 'komari', label: 'Komari' },
+  { value: 'cfsm', label: 'CF-Server-Monitor' },
 ]
 
 const TRAFFIC_METHODS = [
@@ -107,6 +109,12 @@ function ProbeManagePage() {
     servers: [] as ServerForm[],
   })
   const [syncLoading, setSyncLoading] = useState(false)
+  // undefined 保留同一面板已保存的口令，空字符串清除。
+  const [appPassword, setAppPassword] = useState<string>()
+  const isCFSM = formState.probeType === 'cfsm'
+  const trafficMethods = isCFSM
+    ? [...TRAFFIC_METHODS, { value: 'max', label: '上下行取较大值' }]
+    : TRAFFIC_METHODS
 
   const generateKey = () =>
     typeof crypto !== 'undefined' && crypto?.randomUUID
@@ -132,12 +140,17 @@ function ProbeManagePage() {
     staleTime: 5 * 60 * 1000,
   })
 
+  const keepPassword = isCFSM && configData?.config.has_app_password &&
+    configData.config.address.trim().replace(/\/+$/, '') === formState.address.trim().replace(/\/+$/, '') &&
+    appPassword === undefined
+
   useEffect(() => {
     const config = configData?.config
     if (!config) {
       return
     }
 
+    setAppPassword(undefined)
     const normalizedType = (config.probe_type ?? '').toLowerCase().trim()
     const fallbackType = PROBE_TYPES[0]?.value ?? 'nezha'
     const matchedType = PROBE_TYPES.some((item) => item.value === normalizedType)
@@ -187,6 +200,7 @@ function ProbeManagePage() {
       const payload = {
         probe_type: formState.probeType,
         address: formState.address.trim(),
+        app_password: isCFSM ? appPassword : undefined,
         servers: formState.servers.map((server) => ({
           server_id: server.server_id.trim(),
           name: server.name.trim(),
@@ -208,12 +222,16 @@ function ProbeManagePage() {
       return response.data as { config: ProbeConfigResponse }
     },
     onSuccess: (data) => {
+      setAppPassword(undefined)
       toast.success('探针配置已保存')
       queryClient.setQueryData(['probe-config'], { config: data.config })
       // 使流量汇总数据缓存失效，以便重新获取最新数据
       queryClient.invalidateQueries({ queryKey: ['traffic-summary'] })
     },
-    onError: handleServerError,
+    onError: (error) => {
+      if (isCFSM) toast.error(error.response?.data?.error || '保存探针配置失败')
+      else handleServerError(error)
+    },
   })
 
   const deleteMutation = useMutation({
@@ -222,6 +240,7 @@ function ProbeManagePage() {
       return response.data
     },
     onSuccess: () => {
+      setAppPassword(undefined)
       toast.success('探针配置已删除')
       // 重置表单状态
       setFormState({
@@ -289,70 +308,6 @@ function ProbeManagePage() {
 
   const trimAddress = () => formState.address.trim().replace(/\/$/, '')
 
-  const fetchDstatusServers = async (baseURL: string): Promise<ServerForm[]> => {
-    const response = await api.post('/api/admin/probe-sync', {
-      probe_type: 'dstatus',
-      address: baseURL,
-    })
-
-    const servers: Array<any> = response.data?.servers ?? []
-    return servers.map((server, index) => ({
-      key: `${server.server_id || 'server'}-${index}-${generateKey()}`,
-      server_id: server.server_id ?? '',
-      name: server.name ?? `服务器 ${index + 1}`,
-      traffic_method: server.traffic_method ?? 'both',
-      monthly_traffic_gb: server.monthly_traffic_gb ?? 0,
-    }))
-  }
-
-  const fetchNezhaServers = async (baseURL: string): Promise<ServerForm[]> => {
-    const response = await api.post('/api/admin/probe-sync', {
-      probe_type: 'nezha',
-      address: baseURL,
-    })
-
-    const servers: Array<any> = response.data?.servers ?? []
-    return servers.map((server, index) => ({
-      key: `${server.server_id || 'server'}-${index}-${generateKey()}`,
-      server_id: server.server_id ?? '',
-      name: server.name ?? `服务器 ${index + 1}`,
-      traffic_method: server.traffic_method ?? 'both',
-      monthly_traffic_gb: server.monthly_traffic_gb ?? null,
-    }))
-  }
-
-  const fetchKomariServers = async (baseURL: string): Promise<ServerForm[]> => {
-    const response = await api.post('/api/admin/probe-sync', {
-      probe_type: 'komari',
-      address: baseURL,
-    })
-
-    const servers: Array<any> = response.data?.servers ?? []
-    return servers.map((server, index) => ({
-      key: `${server.server_id || 'server'}-${index}-${generateKey()}`,
-      server_id: server.server_id ?? '',
-      name: server.name ?? `服务器 ${index + 1}`,
-      traffic_method: server.traffic_method ?? 'both',
-      monthly_traffic_gb: server.monthly_traffic_gb ?? null,
-    }))
-  }
-
-  const fetchNezhaV0Servers = async (baseURL: string): Promise<ServerForm[]> => {
-    const response = await api.post('/api/admin/probe-sync', {
-      probe_type: 'nezhav0',
-      address: baseURL,
-    })
-
-    const servers: Array<any> = response.data?.servers ?? []
-    return servers.map((server, index) => ({
-      key: `${server.server_id || 'server'}-${index}-${generateKey()}`,
-      server_id: server.server_id ?? '',
-      name: server.name ?? `服务器 ${index + 1}`,
-      traffic_method: server.traffic_method ?? 'both',
-      monthly_traffic_gb: 0,
-    }))
-  }
-
   const handleSyncServers = async () => {
     if (!formState.address.trim()) {
       toast.error('请先填写探针面板地址')
@@ -361,21 +316,21 @@ function ProbeManagePage() {
 
     setSyncLoading(true)
     try {
-      const baseURL = trimAddress()
-      let mapped: ServerForm[] = []
-
-      if (formState.probeType === 'dstatus') {
-        mapped = await fetchDstatusServers(baseURL)
-      } else if (formState.probeType === 'nezha') {
-        mapped = await fetchNezhaServers(baseURL)
-      } else if (formState.probeType === 'nezhav0') {
-        mapped = await fetchNezhaV0Servers(baseURL)
-      } else if (formState.probeType === 'komari') {
-        mapped = await fetchKomariServers(baseURL)
-      } else {
-        toast.error('当前探针类型暂不支持自动同步')
-        return
-      }
+      const response = await api.post('/api/admin/probe-sync', {
+        probe_type: formState.probeType,
+        address: trimAddress(),
+        app_password: isCFSM ? appPassword : undefined,
+      })
+      const servers: ProbeConfigResponse['servers'] = response.data?.servers ?? []
+      const mapped: ServerForm[] = servers.map((server, index) => ({
+        key: `${server.server_id || 'server'}-${index}-${generateKey()}`,
+        server_id: server.server_id ?? '',
+        name: server.name ?? `服务器 ${index + 1}`,
+        traffic_method: server.traffic_method ?? 'both',
+        monthly_traffic_gb: formState.probeType === 'nezhav0'
+          ? 0
+          : server.monthly_traffic_gb ?? (formState.probeType === 'dstatus' ? 0 : null),
+      }))
 
       if (mapped.length === 0) {
         toast.error('未从面板获取到服务器列表')
@@ -388,10 +343,7 @@ function ProbeManagePage() {
       }))
       toast.success('已从面板同步服务器列表')
     } catch (error) {
-      console.error(error)
-      toast.error(
-        error instanceof Error ? error.message : '同步服务器失败，请检查面板地址或网络'
-      )
+      toast.error(error.response?.data?.error || '同步服务器失败，请检查面板地址或网络')
     } finally {
       setSyncLoading(false)
     }
@@ -536,7 +488,7 @@ function ProbeManagePage() {
           <Card>
             <CardHeader>
               <CardTitle>探针信息</CardTitle>
-              <CardDescription>支持哪吒、DStatus、Komari 三种探针类型。</CardDescription>
+              <CardDescription>支持哪吒、DStatus、Komari 和 CF-Server-Monitor。</CardDescription>
             </CardHeader>
             <CardContent className='space-y-6'>
               <div className='grid gap-6 sm:grid-cols-2'>
@@ -545,9 +497,19 @@ function ProbeManagePage() {
                   <Select
                     key={formState.probeType}
                     value={formState.probeType}
-                    onValueChange={(value) =>
-                      setFormState((prev) => ({ ...prev, probeType: value }))
-                    }
+                    disabled={syncLoading}
+                    onValueChange={(value) => {
+                      setAppPassword(undefined)
+                      setFormState((prev) => ({
+                        ...prev,
+                        probeType: value,
+                        servers: prev.servers.map((s) =>
+                          value !== 'cfsm' && s.traffic_method === 'max'
+                            ? { ...s, traffic_method: 'both' }
+                            : s
+                        ),
+                      }))
+                    }}
                   >
                     <SelectTrigger id='probe-type'>
                       <SelectValue placeholder='选择探针类型' />
@@ -566,13 +528,41 @@ function ProbeManagePage() {
                   <Input
                     id='probe-address'
                     value={formState.address}
-                    onChange={(event) =>
-                      setFormState((prev) => ({ ...prev, address: event.target.value }))
-                    }
-                    placeholder='例如：https://panel.example.com'
+                    disabled={syncLoading}
+                    onChange={(event) => {
+                      const address = event.target.value
+                      setAppPassword(undefined)
+                      setFormState((prev) => ({ ...prev, address }))
+                    }}
+                    placeholder={isCFSM ? 'https://monitor.example.com' : '例如：https://panel.example.com'}
                   />
                 </div>
               </div>
+              {isCFSM && (
+                <div className='space-y-2'>
+                  <Label htmlFor='cfsm-password'>App 访问口令（选填）</Label>
+                  <div className='flex gap-2'>
+                    <Input
+                      id='cfsm-password'
+                      type='password'
+                      autoComplete='new-password'
+                      disabled={syncLoading}
+                      value={appPassword ?? ''}
+                      onChange={(e) => setAppPassword(e.target.value || undefined)}
+                      placeholder={keepPassword ? '已保存，留空保持不变' : '公开站点可留空'}
+                    />
+                    {keepPassword && (
+                      <Button type='button' variant='outline' disabled={syncLoading} onClick={() => setAppPassword('')}>
+                        清除口令
+                      </Button>
+                    )}
+                  </div>
+                  <p className='text-sm text-muted-foreground'>
+                    {appPassword === '' && '保存后将清除口令。'}
+                    前后端分离时请填写 Worker API 地址。私有站点或隐藏服务器请使用「安全设置」中的 App 访问口令，请勿填写管理员密码或 API_SECRET。
+                  </p>
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -584,7 +574,7 @@ function ProbeManagePage() {
                 <p className='mt-2 text-sm font-semibold text-destructive'>请为每个服务器填写月流量（GB），该字段为必填项。</p>
               </div>
               <div className='flex flex-wrap gap-2'>
-                {['dstatus', 'nezha', 'nezhav0', 'komari'].includes(formState.probeType) ? (
+                {PROBE_TYPES.some((item) => item.value === formState.probeType) ? (
                   <Button
                     type='button'
                     variant='secondary'
@@ -658,7 +648,7 @@ function ProbeManagePage() {
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
-                                  {TRAFFIC_METHODS.map((item) => (
+                                  {trafficMethods.map((item) => (
                                     <SelectItem key={item.value} value={item.value}>
                                       {item.label}
                                     </SelectItem>
@@ -768,7 +758,7 @@ function ProbeManagePage() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              {TRAFFIC_METHODS.map((item) => (
+                              {trafficMethods.map((item) => (
                                 <SelectItem key={item.value} value={item.value}>
                                   {item.label}
                                 </SelectItem>

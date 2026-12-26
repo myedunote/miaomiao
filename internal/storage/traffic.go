@@ -128,7 +128,7 @@ func scanSubscriptionLink(scanner rowScanner) (SubscriptionLink, error) {
 
 func scanProbeConfig(scanner rowScanner) (ProbeConfig, error) {
 	var cfg ProbeConfig
-	if err := scanner.Scan(&cfg.ID, &cfg.ProbeType, &cfg.Address, &cfg.CreatedAt, &cfg.UpdatedAt); err != nil {
+	if err := scanner.Scan(&cfg.ID, &cfg.ProbeType, &cfg.Address, &cfg.AppPassword, &cfg.CreatedAt, &cfg.UpdatedAt); err != nil {
 		return ProbeConfig{}, err
 	}
 	return cfg, nil
@@ -176,19 +176,22 @@ const (
 	ProbeTypeNezhaV0 = "nezhav0"
 	ProbeTypeDstatus = "dstatus"
 	ProbeTypeKomari  = "komari"
+	ProbeTypeCFSM    = "cfsm"
 
 	TrafficMethodUp   = "up"
 	TrafficMethodDown = "down"
 	TrafficMethodBoth = "both"
+	TrafficMethodMax  = "max"
 )
 
 type ProbeConfig struct {
-	ID        int64
-	ProbeType string
-	Address   string
-	Servers   []ProbeServer
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID          int64
+	ProbeType   string
+	Address     string
+	AppPassword string `json:"-"`
+	Servers     []ProbeServer
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type ProbeServer struct {
@@ -407,6 +410,7 @@ var (
 		ProbeTypeNezhaV0: {},
 		ProbeTypeDstatus: {},
 		ProbeTypeKomari:  {},
+		ProbeTypeCFSM:    {},
 	}
 	allowedTrafficMethods = map[string]struct{}{
 		TrafficMethodUp:   {},
@@ -702,43 +706,8 @@ CREATE TABLE IF NOT EXISTS subscription_links (
 		return fmt.Errorf("create short_url index: %w", err)
 	}
 
-	// Migrate existing probe_configs table to add nezhav0 support BEFORE creating with IF NOT EXISTS
-	if err := r.migrateProbeConfigsForNezhaV0(); err != nil {
-		return fmt.Errorf("migrate probe_configs for nezhav0: %w", err)
-	}
-
-	const probeConfigSchema = `
-CREATE TABLE IF NOT EXISTS probe_configs (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    probe_type TEXT NOT NULL CHECK (probe_type IN ('nezha','nezhav0','dstatus','komari')),
-    address TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-`
-
-	if _, err := r.db.Exec(probeConfigSchema); err != nil {
-		return fmt.Errorf("migrate probe_configs: %w", err)
-	}
-
-	const probeServersSchema = `
-CREATE TABLE IF NOT EXISTS probe_servers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    config_id INTEGER NOT NULL,
-    server_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    traffic_method TEXT NOT NULL CHECK (traffic_method IN ('up','down','both')),
-    monthly_traffic_bytes INTEGER NOT NULL DEFAULT 0 CHECK (monthly_traffic_bytes >= 0),
-    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(config_id) REFERENCES probe_configs(id) ON DELETE CASCADE,
-    UNIQUE(config_id, server_id)
-);
-`
-
-	if _, err := r.db.Exec(probeServersSchema); err != nil {
-		return fmt.Errorf("migrate probe_servers: %w", err)
+	if err := r.migrateProbeTables(); err != nil {
+		return fmt.Errorf("migrate probe tables: %w", err)
 	}
 
 	if err := r.ensureDefaultProbeConfig(); err != nil {
@@ -1706,7 +1675,7 @@ func (r *TrafficRepository) GetProbeConfig(ctx context.Context) (ProbeConfig, er
 		ctx = context.Background()
 	}
 
-	row := r.db.QueryRowContext(ctx, `SELECT id, probe_type, address, created_at, updated_at FROM probe_configs WHERE id = 1 LIMIT 1`)
+	row := r.db.QueryRowContext(ctx, `SELECT id, probe_type, address, app_password, created_at, updated_at FROM probe_configs WHERE id = 1 LIMIT 1`)
 	result, err := scanProbeConfig(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1760,6 +1729,9 @@ func (r *TrafficRepository) UpsertProbeConfig(ctx context.Context, cfg ProbeConf
 		return ProbeConfig{}, errors.New("unsupported probe type")
 	}
 
+	if cfg.ProbeType != ProbeTypeCFSM {
+		cfg.AppPassword = ""
+	}
 	cfg.Address = strings.TrimSpace(cfg.Address)
 	if cfg.Address == "" {
 		return ProbeConfig{}, errors.New("probe address is required")
@@ -1782,7 +1754,7 @@ func (r *TrafficRepository) UpsertProbeConfig(ctx context.Context, cfg ProbeConf
 		}
 
 		method := strings.ToLower(strings.TrimSpace(srv.TrafficMethod))
-		if _, ok := allowedTrafficMethods[method]; !ok {
+		if _, ok := allowedTrafficMethods[method]; !ok && !(cfg.ProbeType == ProbeTypeCFSM && method == TrafficMethodMax) {
 			return ProbeConfig{}, fmt.Errorf("server %d: unsupported traffic method", idx+1)
 		}
 
@@ -1804,7 +1776,7 @@ func (r *TrafficRepository) UpsertProbeConfig(ctx context.Context, cfg ProbeConf
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO probe_configs (id, probe_type, address) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET probe_type = excluded.probe_type, address = excluded.address, updated_at = CURRENT_TIMESTAMP`, cfg.ProbeType, cfg.Address); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO probe_configs (id, probe_type, address, app_password) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET probe_type = excluded.probe_type, address = excluded.address, app_password = excluded.app_password, updated_at = CURRENT_TIMESTAMP`, cfg.ProbeType, cfg.Address, cfg.AppPassword); err != nil {
 		return ProbeConfig{}, fmt.Errorf("upsert probe config: %w", err)
 	}
 
@@ -1867,78 +1839,68 @@ func (r *TrafficRepository) ensureDefaultProbeConfig() error {
 	return nil
 }
 
-func (r *TrafficRepository) migrateProbeConfigsForNezhaV0() error {
-	// Check if table exists first
-	rows, err := r.db.Query(`SELECT sql FROM sqlite_master WHERE type='table' AND name='probe_configs'`)
-	if err != nil {
-		return fmt.Errorf("query schema: %w", err)
-	}
-	defer rows.Close()
+const probeConfigSchema = `
+CREATE TABLE IF NOT EXISTS probe_configs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    probe_type TEXT NOT NULL CHECK (probe_type IN ('nezha','nezhav0','dstatus','komari','cfsm')),
+    address TEXT NOT NULL,
+    app_password TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`
+const probeServersSchema = `
+CREATE TABLE IF NOT EXISTS probe_servers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_id INTEGER NOT NULL,
+    server_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    traffic_method TEXT NOT NULL CHECK (traffic_method IN ('up','down','both','max')),
+    monthly_traffic_bytes INTEGER NOT NULL DEFAULT 0 CHECK (monthly_traffic_bytes >= 0),
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(config_id) REFERENCES probe_configs(id) ON DELETE CASCADE,
+    UNIQUE(config_id, server_id)
+);
+`
 
-	var schemaSql string
-	if rows.Next() {
-		if err := rows.Scan(&schemaSql); err != nil {
-			return fmt.Errorf("scan schema: %w", err)
-		}
-	} else {
-		// Table doesn't exist yet, no migration needed
-		return nil
-	}
-	rows.Close()
-
-	// If schema already contains nezhav0, no migration needed
-	if strings.Contains(schemaSql, "nezhav0") {
-		return nil
-	}
-
-	// If old schema doesn't contain probe_type check, also skip (brand new table will be created correctly)
-	if !strings.Contains(schemaSql, "probe_type") {
-		return nil
-	}
-
-	// Need to migrate: recreate table with new CHECK constraint
+// Rebuild both CHECK constraints atomically. Rename the child table too so
+// dropping the old parent cannot cascade into the new server list.
+func (r *TrafficRepository) migrateProbeTables() error {
 	tx, err := r.db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
+		return err
 	}
 	defer tx.Rollback()
 
-	// Create new table with updated schema
-	_, err = tx.Exec(`
-CREATE TABLE probe_configs_new (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    probe_type TEXT NOT NULL CHECK (probe_type IN ('nezha','nezhav0','dstatus','komari')),
-    address TEXT NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-)`)
-	if err != nil {
-		return fmt.Errorf("create new table: %w", err)
+	if _, err := tx.Exec(probeConfigSchema + probeServersSchema); err != nil {
+		return err
+	}
+	var schema string
+	if err := tx.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='probe_configs'").Scan(&schema); err != nil {
+		return err
+	}
+	if strings.Contains(schema, "'cfsm'") {
+		return tx.Commit()
 	}
 
-	// Copy data from old table
-	_, err = tx.Exec(`INSERT INTO probe_configs_new SELECT * FROM probe_configs`)
-	if err != nil {
-		return fmt.Errorf("copy data: %w", err)
+	if _, err := tx.Exec("ALTER TABLE probe_configs RENAME TO probe_configs_old; ALTER TABLE probe_servers RENAME TO probe_servers_old;"); err != nil {
+		return err
 	}
-
-	// Drop old table
-	_, err = tx.Exec(`DROP TABLE probe_configs`)
-	if err != nil {
-		return fmt.Errorf("drop old table: %w", err)
+	if _, err := tx.Exec(probeConfigSchema + probeServersSchema); err != nil {
+		return err
 	}
-
-	// Rename new table
-	_, err = tx.Exec(`ALTER TABLE probe_configs_new RENAME TO probe_configs`)
-	if err != nil {
-		return fmt.Errorf("rename table: %w", err)
+	if _, err := tx.Exec(`
+INSERT INTO probe_configs (id, probe_type, address, created_at, updated_at)
+    SELECT id, probe_type, address, created_at, updated_at FROM probe_configs_old;
+INSERT INTO probe_servers (id, config_id, server_id, name, traffic_method, monthly_traffic_bytes, position, created_at, updated_at)
+    SELECT id, config_id, server_id, name, traffic_method, monthly_traffic_bytes, position, created_at, updated_at FROM probe_servers_old;
+DROP TABLE probe_servers_old;
+DROP TABLE probe_configs_old;`); err != nil {
+		return err
 	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
-	}
-
-	return nil
+	return tx.Commit()
 }
 
 func (r *TrafficRepository) ensureUserColumn(name, definition string) error {

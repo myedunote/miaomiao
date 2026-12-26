@@ -27,17 +27,19 @@ type probeServerPayload struct {
 }
 
 type probeConfigPayload struct {
-	ProbeType string               `json:"probe_type"`
-	Address   string               `json:"address"`
-	Servers   []probeServerPayload `json:"servers"`
-	CreatedAt time.Time            `json:"created_at"`
-	UpdatedAt time.Time            `json:"updated_at"`
+	HasAppPassword bool                 `json:"has_app_password,omitempty"`
+	ProbeType      string               `json:"probe_type"`
+	Address        string               `json:"address"`
+	Servers        []probeServerPayload `json:"servers"`
+	CreatedAt      time.Time            `json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 type probeConfigUpdateRequest struct {
-	ProbeType string `json:"probe_type"`
-	Address   string `json:"address"`
-	Servers   []struct {
+	AppPassword *string `json:"app_password"`
+	ProbeType   string  `json:"probe_type"`
+	Address     string  `json:"address"`
+	Servers     []struct {
 		ServerID         string  `json:"server_id"`
 		Name             string  `json:"name"`
 		TrafficMethod    string  `json:"traffic_method"`
@@ -120,7 +122,20 @@ func (h *probeConfigHandler) handleUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	var password string
+	if probeType == storage.ProbeTypeCFSM {
+		var err error
+		password, err = cfsmPassword(r.Context(), h.repo, address, payload.AppPassword)
+		if err != nil {
+			writeBadRequest(w, err.Error())
+			return
+		}
+	}
+
 	allowedMethods := getAllowedTrafficMethods()
+	if probeType == storage.ProbeTypeCFSM {
+		allowedMethods[storage.TrafficMethodMax] = struct{}{}
+	}
 	sanitized := make([]sanitizedServer, 0, len(payload.Servers))
 	for idx, srv := range payload.Servers {
 		serverID := strings.TrimSpace(srv.ServerID)
@@ -170,9 +185,10 @@ func (h *probeConfigHandler) handleUpdate(w http.ResponseWriter, r *http.Request
 	}
 
 	updated, err := h.repo.UpsertProbeConfig(r.Context(), storage.ProbeConfig{
-		ProbeType: probeType,
-		Address:   address,
-		Servers:   servers,
+		ProbeType:   probeType,
+		AppPassword: password,
+		Address:     address,
+		Servers:     servers,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -222,11 +238,12 @@ func convertProbeConfigResponse(cfg storage.ProbeConfig) probeConfigPayload {
 	}
 
 	return probeConfigPayload{
-		ProbeType: cfg.ProbeType,
-		Address:   cfg.Address,
-		Servers:   servers,
-		CreatedAt: cfg.CreatedAt,
-		UpdatedAt: cfg.UpdatedAt,
+		ProbeType:      cfg.ProbeType,
+		HasAppPassword: cfg.AppPassword != "",
+		Address:        cfg.Address,
+		Servers:        servers,
+		CreatedAt:      cfg.CreatedAt,
+		UpdatedAt:      cfg.UpdatedAt,
 	}
 }
 
@@ -240,6 +257,7 @@ func getAllowedProbeTypes() map[string]struct{} {
 		storage.ProbeTypeNezhaV0: {},
 		storage.ProbeTypeDstatus: {},
 		storage.ProbeTypeKomari:  {},
+		storage.ProbeTypeCFSM:    {},
 	}
 }
 
